@@ -102,8 +102,39 @@ impl Automation {
     }
 }
 
+/// Notices keyboard-light changes the app didn't make (the laptop's Fn keys),
+/// so the level the user chose last, wherever they chose it, is the one
+/// restored at the next start.
+#[derive(Debug, Default)]
+pub struct KbdWatch {
+    seen: Option<u8>,
+}
+
+impl KbdWatch {
+    /// `level`: what the laptop reports now (None if it couldn't be read).
+    /// `ours`: the app itself may have changed the light since the last call
+    /// (or the laptop just woke up). Returns a level to save as the user's.
+    pub fn observe(&mut self, level: Option<u8>, ours: bool) -> Option<u8> {
+        let level = level?;
+        let prev = self.seen.replace(level);
+        (!ours && prev.is_some_and(|p| p != level)).then_some(level)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keyboard_keys_change_is_remembered_but_not_the_apps_own() {
+        let mut w = KbdWatch::default();
+        assert_eq!(w.observe(Some(2), false), None, "first reading: nothing to compare");
+        assert_eq!(w.observe(Some(2), false), None);
+        assert_eq!(w.observe(Some(0), false), Some(0), "Fn key turned it off");
+        assert_eq!(w.observe(Some(0), false), None, "only once");
+        assert_eq!(w.observe(Some(3), true), None, "the app set it");
+        assert_eq!(w.observe(None, false), None, "unreadable: keep what was seen");
+        assert_eq!(w.observe(Some(1), false), Some(1));
+    }
+
     use super::*;
     use crate::ec::map::{ChargeLimit, FanCurve, KbdBacklight};
 

@@ -18,7 +18,7 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontData, FontFamily, FontId, Id, Mesh, Painter, Pos2, Rect,
     Sense, Shape, Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2,
 };
-use dragonslayer::automation::{Action, Automation};
+use dragonslayer::automation::{Action, Automation, KbdWatch};
 use dragonslayer::autostart;
 use dragonslayer::controller::{Controller, Status};
 use dragonslayer::ec::backend::{EcBackend, EcError, EcResult, MockEc};
@@ -325,7 +325,10 @@ fn spawn_worker<B: EcBackend + 'static>(
         let mut front_app = sysinfo::FrontApp::default();
         let screen_rates = if persist { display::rates() } else { vec![48, 144] };
         let mut tick: u32 = 0;
+        // keyboard light changed with the Fn keys: remember it like a choice in the app
+        let mut kbd_watch = KbdWatch::default();
         loop {
+            let mut kbd_ours = false;
             match rx.recv_timeout(Duration::from_secs(1)) {
                 // the app is quitting: give the fan back to the laptop's own curve
                 // (a Smart speed must not stay behind with nothing steering it)
@@ -338,6 +341,7 @@ fn spawn_worker<B: EcBackend + 'static>(
                     return;
                 }
                 Ok(cmd) => {
+                    kbd_ours |= matches!(cmd, Cmd::Kbd(_));
                     let was = settings.refresh;
                     let forget = matches!(cmd, Cmd::SmartForget);
                     let (what, result) = apply(&mut ctl, cmd, &mut settings, &mut brain, persist);
@@ -393,6 +397,7 @@ fn spawn_worker<B: EcBackend + 'static>(
                 // Smart mode handles battery itself: no switch to Silent
                 actions.retain(|(a, _)| !(settings.smart && matches!(a, Action::Fan(_))));
                 for (act, why) in &actions {
+                    kbd_ours |= matches!(act, Action::Kbd(_) | Action::RestoreUser);
                     let r: EcResult<()> = match act {
                         Action::Boost(b) => ctl.set_cooler_boost(*b),
                         Action::Fan(f) => ctl.set_fan_profile(*f, settings.curve),
@@ -416,6 +421,23 @@ fn spawn_worker<B: EcBackend + 'static>(
             // when the laptop's doesn't match it
             let dt = last_tick.elapsed().as_secs_f32();
             last_tick = Instant::now();
+
+            // a long gap means the laptop slept: whatever the light did meanwhile
+            // wasn't a key press
+            let level = status.as_ref().ok().and_then(|st| st.kbd_backlight.ok()).map(|k| k.level());
+            if let Some(l) = kbd_watch.observe(level, kbd_ours || dt > 5.0)
+                && settings.kbd != Some(l)
+            {
+                settings.kbd = Some(l);
+                let name = ["off", "low", "mid", "high"][l.min(3) as usize];
+                let saved = if persist { settings.save() } else { Ok(()) };
+                let mut s = shared.lock().unwrap();
+                s.settings = settings.clone();
+                s.message = Some(match saved {
+                    Ok(()) => (format!("Keyboard light {name}: remembered for next start"), true, Instant::now()),
+                    Err(e) => (format!("Keyboard light {name}, but it could not be saved: {e}"), false, Instant::now()),
+                });
+            }
             if let Some(c) = cpu_pct {
                 cpu_load = c;
             }
