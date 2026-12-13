@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DragonSlayer
+GenericName=Laptop control
+Comment=Fan, battery and keyboard control for the MSI GF63 Thin
+Exec=/opt/dragonslayer/dragonslayer
+Icon=dragonslayer
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=fan;msi;battery;keyboard;cooler boost;dragon center;
+StartupWMClass=dragonslayer
+SingleMainWindow=true

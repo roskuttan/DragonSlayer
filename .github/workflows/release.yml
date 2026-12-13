@@ -1,0 +1,71 @@
+# Pushing a version tag (git tag v0.2.0 && git push origin v0.2.0) builds
+# both downloads with the project's own release scripts and attaches them
+# to a DRAFT GitHub release for that tag: review it, then press Publish.
+#   Windows: DragonSlayer-<tag>-windows-x64.zip + SHA256SUMS.txt
+#   Linux:   DragonSlayer-<tag>-linux-x86_64.tar.gz + .sha256
+#            (built on Ubuntu 24.04, so it runs there and on newer distros)
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build and package
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File research\build-release.ps1 -Version "${{ github.ref_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build and package
+        run: ./research/build-release-linux.sh "${{ github.ref_name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Attach to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          ls -l out
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --draft --title "DragonSlayer $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" out/* --repo "$REPO" --clobber

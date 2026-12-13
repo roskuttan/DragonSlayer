@@ -1,7 +1,8 @@
 //! The user's chosen settings, remembered between runs and re-applied when
 //! the app starts (Dragon Center does the same at login).
 //!
-//! Stored as plain `key=value` lines in `%APPDATA%\DragonSlayer\settings.txt`.
+//! Stored as plain `key=value` lines in `%APPDATA%\DragonSlayer\settings.txt`
+//! (Linux: `~/.config/DragonSlayer/settings.txt`).
 //! Hardware settings are only stored once the user actually changed them.
 
 use std::path::{Path, PathBuf};
@@ -176,8 +177,19 @@ impl Settings {
         Self::path().map(|p| p.with_file_name("learned.txt"))
     }
 
+    #[cfg(windows)]
     pub fn path() -> Option<PathBuf> {
         Some(Self::path_in(Path::new(&std::env::var_os("APPDATA")?)))
+    }
+
+    /// Linux: `~/.config/DragonSlayer/settings.txt` (`$XDG_CONFIG_HOME`).
+    #[cfg(not(windows))]
+    pub fn path() -> Option<PathBuf> {
+        let base = match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            Some(b) => b,
+            None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+        };
+        Some(Self::path_in(&base))
     }
 
     /// `<base>\DragonSlayer\settings.txt`. The app was called MSI Control

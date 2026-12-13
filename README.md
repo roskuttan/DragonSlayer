@@ -7,7 +7,8 @@
 <p align="center">
   <b>A fast, open-source replacement for MSI Dragon Center</b><br>
   Fan, battery and keyboard control for the <b>MSI GF63 Thin</b> laptop, in one 7 MB app.<br>
-  No background services, no MSI drivers, and a fan mode that learns your laptop.
+  No background services, no MSI drivers, and a fan mode that learns your laptop.<br>
+  Native on <b>Windows</b> and <b>Linux</b> (see <a href="#linux">Linux</a>).
 </p>
 
 <p align="center">
@@ -192,6 +193,76 @@ first: `target\release\dragonslayer.exe --mock`.
 MSI's uninstallers can leave the `MSIO` driver behind; check
 `sc query MSIO` and remove it if you don't need it.
 
+## Linux
+
+The same app runs natively on Linux (the same Rust code and egui window;
+no Wine): the same tabs, controls, Smart fan mode, automation, history log,
+tray menu and command-line tool. Where Windows features are tied to the OS,
+Linux gets its own equivalent:
+
+| | Windows | Linux |
+|---|---|---|
+| Reaching the EC | PawnIO, a signed driver, ports 0x62/0x66 | DragonSlayer's own small kernel module (`kernel/`, built with DKMS and signed with your machine's Secure Boot key), or the kernel's `ec_sys` as a fallback: every byte goes through the kernel's own EC driver and lock, so it never races the kernel's EC traffic |
+| Admin rights | the whole app, via a Task Scheduler task | the app runs as you; a tiny root helper (`dragonslayer-ec-helper`, started with `pkexec`) opens the EC, **drops root**, and re-checks every write itself (firmware gate, allowlist, valid values, fan floor). Installed, a polkit rule means no password prompt |
+| Power plans | Windows power plans | power-profiles-daemon: Power Saver / Balanced / Performance |
+| Screen refresh | Windows display settings | GNOME's display settings over D-Bus, or `xrandr` on other X11 desktops (this laptop offers 48 / 60 / 90 / 120 / 144 Hz on Linux) |
+| Windows-key lock | keyboard hook | **Super-key lock**: GNOME's Activities key is off while locked, and comes back when unlocked or when the app quits |
+| Start with Windows | Task Scheduler | **Start at login** (`~/.config/autostart`) |
+| Settings, history | `%APPDATA%\DragonSlayer` | `~/.config/DragonSlayer` |
+| Tray | icon, tooltip, click to open | AppIndicator: the tooltip text is the menu's first line, "Open DragonSlayer" opens the window (AppIndicators have no tooltips or click events) |
+| NVIDIA GPU stats | `nvidia-smi` | `nvidia-smi`, but only while the GPU is awake anyway: asking would wake a sleeping (runtime-suspended) GPU and drain the battery |
+| GPU temperature | always a reading | Linux powers the NVIDIA GPU off completely while nothing uses it, and the EC then reports 0: shown as **Off · Sleeping** (the chart's GPU line pauses); the real temperature is back as soon as anything wakes the GPU |
+
+The window uses X11 (XWayland on a Wayland desktop), because Wayland doesn't
+let an app hide to the tray, start hidden, or bring its window back.
+
+### Secure Boot
+
+Secure Boot stays on. With it, the Linux kernel is locked down and refuses
+the usual routes to the EC (`ec_sys` write support, `/dev/port`), but it
+loads kernel modules signed with a key you enrolled, the way Windows loads
+the signed PawnIO driver. So DragonSlayer ships a tiny module,
+`dragonslayer_ec` (`kernel/dragonslayer_ec.c`, ~200 lines). It makes a
+root-only `/dev/dragonslayer_ec` that reads the EC through the kernel's own
+`ec_read`, and writes **only** the registers the app changes, only with
+values the app would write (fan floor included), and only on verified EC
+firmware. Everything else is refused, even to root.
+
+The installer builds it with DKMS (rebuilt for every new kernel) and signs
+it with this machine's key. Once per machine that key must be enrolled:
+the installer asks you for a one-time password, then after a reboot the
+blue **MOK Manager** screen asks for it again (*Enroll MOK* → *Continue* →
+*Yes* → password → *Reboot*). That step is Secure Boot's own: only a person
+at the keyboard can add a key.
+
+Until the key is enrolled (or without the module), the app falls back to
+`ec_sys`, which a locked-down kernel only lets it **read**. It then says so
+at the bottom of the window: temperatures, fan RPM, battery health, the
+history log and the System tab work, settings can't be changed, and Smart
+mode doesn't learn.
+
+### Install on Linux
+
+From the release tarball: `sudo ./install.sh`. It copies the app to
+`/opt/dragonslayer` (owned by root), adds **DragonSlayer** to the app menu
+and installs the polkit rule for its helper. `sudo /opt/dragonslayer/uninstall.sh`
+removes it and gives the fan back to the laptop's own curve.
+
+From source (Ubuntu / Debian):
+
+```bash
+sudo apt install cargo build-essential pkg-config libgtk-3-dev dkms linux-headers-$(uname -r)
+cargo build --release
+sudo release/linux/install.sh
+```
+
+Without installing: `target/release/dragonslayer --mock` (demo), or
+`target/release/dragonslayer` (asks for your password once to start its
+helper), or `sudo target/release/dragonslayer-cli status`.
+`research/build-release-linux.sh` builds the release tarball. Runtime needs:
+GTK 3 and libayatana-appindicator3 (both on Ubuntu by default), polkit, and
+for the tray on plain GNOME the AppIndicator extension.
+
 ## How it works
 
 ```
@@ -245,6 +316,21 @@ variables.
 `cargo test` runs 64 tests, including Smart mode against a simulated laptop
 built from the real measurements.
 
+**On Linux** (same laptop, Ubuntu 26.04, kernel 7.0, GNOME on Wayland,
+**Secure Boot on**): firmware, temperatures, fan RPM, fan curves and every
+setting match the Windows readings; 100 status reads + 100 full dumps with
+0 errors. Through the signed `dragonslayer_ec` module
+(`research/linux-write-test.sh`): keyboard light, battery limit, a custom
+curve in both tables, Cooler Boost (6,857 RPM, as on Windows) and webcam
+power were changed and read back, then restored; the module refused a
+temperature register, an invalid fan mode, a curve point below the fan
+floor and shift mode. Installed with `install.sh`, the app starts its
+helper through pkexec with no password prompt, Smart mode steers the fan,
+and quitting from the tray hands the fan back to the factory curve. Window,
+tabs, tray, one copy at a time, close to tray and start hidden work.
+`cargo test` on Linux runs 84 tests (the shared ones plus the Linux
+modules and the helper).
+
 ## Project layout
 
 ```
@@ -252,17 +338,21 @@ src/bin/dragonslayer.rs   the app (window, tray, worker)
 src/main.rs               dragonslayer-cli
 src/smart.rs              Smart fan mode: the learning part (pure logic, simulated-laptop tests)
 src/controller.rs         safety layer: firmware gate, allowlist, read-back
-src/ec/                   register map, PawnIO backend (ACPI EC protocol)
+src/ec/                   register map, PawnIO backend (ACPI EC protocol); Linux: ec_sys backend, root helper
 src/settings.rs           saved settings
 src/automation.rs         heat protection, on-battery profile
 src/history.rs            history log
 src/display.rs            screen refresh rates
 src/power.rs, sysinfo.rs  power plans, CPU / GPU / battery readings
 src/autostart.rs, elevation.rs   Task Scheduler tasks, admin rights without a prompt
+src/linux/                the Linux versions of the OS modules above (same API)
+src/bin/dragonslayer-ec-helper.rs   Linux: the root helper (pkexec)
 docs/                     reverse-engineering notes, screenshots
-release/                  installer and uninstaller that ship in the download zip
+release/                  installer and uninstaller that ship in the download zip (release/linux/: the Linux ones)
 research/                 install, release build, measurement, stress-test, screenshot and GIF scripts, raw data
 vendor/pawnio/            PawnIO's signed LpcACPIEC module (LGPL-2.1)
+kernel/                   Linux: DragonSlayer's EC kernel module (DKMS, signed with your machine key)
+.github/workflows/        CI: build + tests on Windows and Linux; a pushed v* tag builds both downloads into a draft release
 ```
 
 ## Credits

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  DragonSlayer: lets the active desktop user start the app's EC helper
+  without a password (the Linux version of opening without a UAC prompt).
+  Only this exact, root-owned path is covered. The helper opens the kernel's
+  EC file, drops root, and accepts only the app's own allow-listed, checked
+  changes (verified firmware, 5 settings and the fan-speed bytes, valid
+  values, the fan floor, read-back).
+-->
+<policyconfig>
+  <vendor>DragonSlayer</vendor>
+  <vendor_url>https://github.com/roskuttan/DragonSlayer</vendor_url>
+  <action id="io.github.roskuttan.dragonslayer.ec">
+    <description>Let DragonSlayer read and change the laptop's fan, battery and keyboard controller</description>
+    <message>DragonSlayer wants to reach the laptop's embedded controller</message>
+    <icon_name>dragonslayer</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/dragonslayer/dragonslayer-ec-helper</annotate>
+  </action>
+</policyconfig>

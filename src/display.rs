@@ -7,11 +7,20 @@
 //! works with whatever rates are listed, so in-between rates added later
 //! as custom display modes get used without changes here.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 
 use crate::settings::Refresh;
 
+// Linux: the same three calls, through the desktop's display settings
+#[cfg(target_os = "linux")]
+#[path = "linux/display.rs"]
+mod linux_os;
+#[cfg(target_os = "linux")]
+pub use linux_os::{current_hz, rates, set_hz};
+
 /// DEVMODEW (220 bytes), display part.
+#[cfg(windows)]
 #[repr(C)]
 struct DevMode {
     device_name: [u16; 32],
@@ -38,18 +47,25 @@ struct DevMode {
     rest: [u32; 8],
 }
 
+#[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EnumDisplaySettingsW(device: *const u16, mode: u32, dm: *mut DevMode) -> i32;
     fn ChangeDisplaySettingsExW(device: *const u16, dm: *mut DevMode, hwnd: *mut c_void, flags: u32, param: *mut c_void) -> i32;
 }
 
+#[cfg(windows)]
 const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+#[cfg(windows)]
 const DM_PELSWIDTH: u32 = 0x0008_0000;
+#[cfg(windows)]
 const DM_PELSHEIGHT: u32 = 0x0010_0000;
+#[cfg(windows)]
 const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+#[cfg(windows)]
 const CDS_TEST: u32 = 2;
 
+#[cfg(windows)]
 fn blank() -> DevMode {
     // SAFETY: DevMode is plain integers; all-zero is a valid value.
     let mut dm: DevMode = unsafe { std::mem::zeroed() };
@@ -57,6 +73,7 @@ fn blank() -> DevMode {
     dm
 }
 
+#[cfg(windows)]
 fn current() -> Option<DevMode> {
     let mut dm = blank();
     // SAFETY: valid out-pointer with its size field set.
@@ -64,11 +81,13 @@ fn current() -> Option<DevMode> {
 }
 
 /// The main screen's refresh rate right now, in Hz.
+#[cfg(windows)]
 pub fn current_hz() -> Option<u32> {
     current().map(|d| d.frequency)
 }
 
 /// Every refresh rate offered at the current resolution, slowest first.
+#[cfg(windows)]
 pub fn rates() -> Vec<u32> {
     let Some(cur) = current() else { return Vec::new() };
     let mut out = Vec::new();
@@ -87,6 +106,7 @@ pub fn rates() -> Vec<u32> {
 
 /// Switches the main screen to `hz` (same resolution). Not saved as the
 /// Windows default: after a restart Windows' own setting applies again.
+#[cfg(windows)]
 pub fn set_hz(hz: u32) -> Result<(), String> {
     let mut dm = current().ok_or("can't read the display mode")?;
     if dm.frequency == hz {
@@ -206,6 +226,7 @@ mod tests {
         assert_eq!(Switcher::default().decide(Refresh::Off, &rates, 48, true, false, 100.0), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn reads_the_real_screen() {
         // only checks that the calls work on whatever machine runs the test
