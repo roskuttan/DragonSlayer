@@ -40,8 +40,21 @@ commands:
 
 Without --mock this talks to your real laptop.";
 
+/// Linux-only commands (the CPU power limit and the GPU need root, like the EC).
+#[cfg(target_os = "linux")]
+const LINUX_COMMANDS: &str = "
+Linux only:
+  cpu-power full|<watts>         sustained CPU power limit (full = the CPU's own)
+  gpu-awake on|off               keep the NVIDIA GPU powered (temperature always shown)";
+#[cfg(not(target_os = "linux"))]
+const LINUX_COMMANDS: &str = "";
+
 fn usage() -> String {
-    USAGE.replace("BACKENDS", BACKENDS).replace("PLANS", PLANS.trim_end())
+    let u = USAGE.replace("BACKENDS", BACKENDS).replace("PLANS", PLANS.trim_end());
+    match u.split_once("\n\nWithout --mock") {
+        Some((cmds, rest)) => format!("{cmds}{LINUX_COMMANDS}\n\nWithout --mock{rest}"),
+        None => u,
+    }
 }
 
 fn parse_shift(s: &str) -> Option<ShiftMode> {
@@ -182,6 +195,13 @@ fn run<B: EcBackend>(backend: EcResult<B>, rest: &[&str], label: String) -> Exit
             Some(c) => ctl.set_charge_limit(c),
             None => return bad("charge must be a number from 10 to 100"),
         },
+        ["cpu-power", "full"] => ctl.backend().set_cpu_power_limit(None),
+        ["cpu-power", w] => match w.trim_end_matches('w').parse() {
+            Ok(w) => ctl.backend().set_cpu_power_limit(Some(w)),
+            Err(_) => return bad("cpu-power takes full or a number of watts"),
+        },
+        ["gpu-awake", "on"] => ctl.backend().set_gpu_awake(true),
+        ["gpu-awake", "off"] => ctl.backend().set_gpu_awake(false),
         ["kbd", l] => match l.parse().ok().and_then(KbdBacklight::new) {
             Some(k) => ctl.set_kbd_backlight(k),
             None => return bad("kbd must be 0, 1, 2 or 3"),
@@ -196,6 +216,17 @@ fn run<B: EcBackend>(backend: EcResult<B>, rest: &[&str], label: String) -> Exit
         Ok(s) => {
             let writes = if ctl.can_write() { "enabled" } else { "DISABLED (read-only)" };
             println!("{label}\n{s}\nWrites        : {writes}");
+            #[cfg(target_os = "linux")]
+            {
+                use dragonslayer::ec::knobs;
+                let root = std::path::Path::new("/");
+                if let Some((now, max)) = knobs::cpu_power(root) {
+                    println!("CPU power     : {now} W sustained (the CPU's own: {max} W)");
+                }
+                if let Some(on) = knobs::gpu_kept_awake(root) {
+                    println!("NVIDIA GPU    : {}", if on { "kept awake" } else { "may power off when idle" });
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail(&e.to_string()),

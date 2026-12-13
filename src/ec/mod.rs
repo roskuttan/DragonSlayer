@@ -9,6 +9,8 @@ pub mod winio;
 pub mod ecsys;
 #[cfg(target_os = "linux")]
 pub mod helper;
+#[cfg(target_os = "linux")]
+pub mod knobs;
 
 #[cfg(windows)]
 pub use auto::{AnyEc, open_hardware};
@@ -69,6 +71,18 @@ mod linux_auto {
             match self {
                 Self::EcSys(e) => e.read_range(start, len),
                 Self::Helper(e) => e.read_range(start, len),
+            }
+        }
+        fn set_cpu_power_limit(&mut self, watts: Option<u32>) -> EcResult<()> {
+            match self {
+                Self::EcSys(e) => e.set_cpu_power_limit(watts),
+                Self::Helper(e) => e.set_cpu_power_limit(watts),
+            }
+        }
+        fn set_gpu_awake(&mut self, on: bool) -> EcResult<()> {
+            match self {
+                Self::EcSys(e) => e.set_gpu_awake(on),
+                Self::Helper(e) => e.set_gpu_awake(on),
             }
         }
     }

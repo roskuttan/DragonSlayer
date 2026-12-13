@@ -211,7 +211,8 @@ Linux gets its own equivalent:
 | Settings, history | `%APPDATA%\DragonSlayer` | `~/.config/DragonSlayer` |
 | Tray | icon, tooltip, click to open | AppIndicator: the tooltip text is the menu's first line, "Open DragonSlayer" opens the window (AppIndicators have no tooltips or click events) |
 | NVIDIA GPU stats | `nvidia-smi` | `nvidia-smi`, but only while the GPU is awake anyway: asking would wake a sleeping (runtime-suspended) GPU and drain the battery |
-| GPU temperature | always a reading | Linux powers the NVIDIA GPU off completely while nothing uses it, and the EC then reports 0: shown as **Off · Sleeping** (the chart's GPU line pauses); the real temperature is back as soon as anything wakes the GPU |
+| GPU temperature | always a reading (the GPU stays powered) | Linux powers the NVIDIA GPU off completely while nothing uses it, and the EC then reports 0: shown as **Off · Sleeping** (the chart's GPU line pauses). **System → Graphics → Keep awake** keeps it powered so the temperature always shows, as on Windows (about 11 W more at idle, measured) |
+| CPU power | Windows' own power management holds full load to about 70–72 °C | **Tools → Power → CPU power: 25 / 35 / 45 W**, the CPU's sustained (RAPL long-term) limit, set through the helper. Under full load on this laptop: 45 W ≈ 90 °C at 3.5 GHz, 35 W ≈ 83 °C at 3.15 GHz, 25 W ≈ 76 °C at 2.65 GHz (measured). The scenarios set it too: Silent 25 W, Balanced 35 W, Performance and Extreme the CPU's full 45 W |
 
 The window uses X11 (XWayland on a Wayland desktop), because Wayland doesn't
 let an app hide to the tray, start hidden, or bring its window back.

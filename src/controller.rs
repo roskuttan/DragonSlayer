@@ -114,6 +114,12 @@ impl<B: EcBackend> Controller<B> {
         self.ec
     }
 
+    /// The backend itself, for what isn't an EC register (Linux: the CPU
+    /// power limit and keeping the GPU awake).
+    pub fn backend(&mut self) -> &mut B {
+        &mut self.ec
+    }
+
     /// All 256 EC bytes, for checking the register map against reality.
     pub fn dump(&mut self) -> EcResult<Vec<u8>> {
         self.ec.read_range(0, 256)

@@ -181,7 +181,8 @@ pub fn gpu() -> Option<Gpu> {
             return Some(asleep(nv.last.as_ref()));
         }
         if nv.quiet_until.is_some_and(|t| Instant::now() < t) {
-            return Some(asleep(nv.last.as_ref()));
+            // awake but idle: its last real reading stands
+            return Some(nv.last.clone().unwrap_or_else(|| asleep(None)));
         }
     }
     if !Path::new(NVIDIA_SMI).is_file() {
@@ -198,8 +199,10 @@ pub fn gpu() -> Option<Gpu> {
         return None;
     }
     let g = parse_smi(&String::from_utf8_lossy(&out.stdout))?;
-    // idle and able to sleep: give it the chance
-    nv.quiet_until = (pci.is_some() && g.util_pct < 1.0).then(|| Instant::now() + IDLE_BACKOFF);
+    // idle and able to sleep: give it the chance (not when it is kept
+    // awake on purpose: asking then wakes nothing)
+    let kept_awake = pci.as_ref().is_some_and(|d| read(d.join("power/control")).as_deref() == Some("on"));
+    nv.quiet_until = (pci.is_some() && !kept_awake && g.util_pct < 1.0).then(|| Instant::now() + IDLE_BACKOFF);
     nv.last = Some(g.clone());
     Some(g)
 }

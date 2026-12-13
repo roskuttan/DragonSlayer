@@ -177,6 +177,10 @@ enum Cmd {
     /// Throw away everything Smart mode has learned
     SmartForget,
     Refresh(Refresh),
+    /// Linux: the CPU's sustained power limit in watts (None = full).
+    CpuPower(Option<u8>),
+    /// Linux: keep the NVIDIA GPU powered so its temperature always shows.
+    GpuAwake(bool),
     /// Quit: restore MSI's curve if Smart was steering, then report back.
     HandBack(mpsc::Sender<()>),
 }
@@ -216,6 +220,18 @@ impl Scenario {
     /// Smart mode runs the fan in this scenario.
     fn smart(self) -> bool {
         matches!(self, Self::Balanced | Self::Performance)
+    }
+
+    /// Linux: the CPU's sustained power limit for this scenario (None =
+    /// full). Measured under full load: 25 W about 76 °C, 35 W about 83 °C,
+    /// full (45 W) about 90 °C.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn cpu_watts(self) -> Option<u8> {
+        match self {
+            Self::Silent => Some(25),
+            Self::Balanced => Some(35),
+            Self::Performance | Self::Extreme => None,
+        }
     }
 
     fn boost(self) -> bool {
@@ -263,6 +279,11 @@ struct Shared {
     plans: Vec<power::Plan>,
     active_plan: Option<power::Guid>,
     camera: bool,
+    /// Linux: (current, maximum) sustained CPU power in watts; None where it
+    /// can't be read (Windows, demo, no RAPL)
+    cpu_power: Option<(u32, u32)>,
+    /// Linux: the NVIDIA GPU is kept awake (None: no NVIDIA GPU, or Windows)
+    gpu_awake: Option<bool>,
     /// Smart fan mode: what it decided this second (None while it is off)
     smart: Option<smart::Decision>,
     brain: BrainView,
@@ -446,6 +467,8 @@ fn spawn_worker<B: EcBackend + 'static>(
             let plans = (persist && tick.is_multiple_of(10)).then(power::plans);
             let active_plan = if persist { power::active() } else { None };
             let camera = tick.is_multiple_of(3).then(sysinfo::camera_present);
+            let cpu_power = if persist { cpu_power_now() } else { None };
+            let gpu_awake = if persist { gpu_awake_now() } else { None };
             tick = tick.wrapping_add(1);
 
             let mut status = ctl.status();
@@ -602,6 +625,8 @@ fn spawn_worker<B: EcBackend + 'static>(
             if let Some(c) = camera {
                 s.camera = c;
             }
+            s.cpu_power = cpu_power;
+            s.gpu_awake = gpu_awake;
             if let Some((m, ok)) = auto_msg {
                 s.message = Some((m, ok, Instant::now()));
             }
@@ -688,6 +713,13 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
                     None => errs.push("no matching power plan".into()),
                 }
             }
+            // Linux: the CPU power limit goes with the scenario
+            if real && cpu_power_now().is_some() {
+                match ctl.backend().set_cpu_power_limit(sc.cpu_watts().map(u32::from)) {
+                    Ok(()) => settings.cpu_watts = sc.cpu_watts(),
+                    Err(e) => errs.push(e.to_string()),
+                }
+            }
             // Balanced and Performance leave the fan to Smart mode
             let fan = if sc.smart() { ctl.set_fan_profile(FanMode::Advanced, Some(smart::curve_for(50))) } else { ctl.set_fan_profile(sc.fan(), settings.curve) };
             match fan {
@@ -734,9 +766,12 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
             settings.heat_protect = on;
             (format!("Heat protection {}", if on { "on" } else { "off" }), Ok(()))
         }
+        // picking a limit means "protect at this temperature": it also
+        // turns heat protection on (it used to only store the limit)
         Cmd::HeatLimit(l) => {
             settings.heat_limit = l;
-            (format!("Heat protection limit {l}°C"), Ok(()))
+            let was_on = std::mem::replace(&mut settings.heat_protect, true);
+            (if was_on { format!("Heat protection limit {l}°C") } else { format!("Heat protection on at {l}°C") }, Ok(()))
         }
         Cmd::BatteryQuiet(on) => {
             settings.battery_quiet = on;
@@ -777,6 +812,20 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
         Cmd::SmartForget => {
             *brain = smart::Brain::default();
             ("Smart mode forgot everything it learned".to_string(), Ok(()))
+        }
+        Cmd::CpuPower(w) => {
+            let res = if real { r(ctl.backend().set_cpu_power_limit(w.map(u32::from))) } else { Ok(()) };
+            if res.is_ok() {
+                settings.cpu_watts = w;
+            }
+            (w.map_or_else(|| "CPU power: full".to_string(), |w| format!("CPU power limited to {w} W")), res)
+        }
+        Cmd::GpuAwake(on) => {
+            let res = if real { r(ctl.backend().set_gpu_awake(on)) } else { Ok(()) };
+            if res.is_ok() {
+                settings.gpu_awake = on;
+            }
+            (if on { "GPU kept awake: its temperature always shows" } else { "GPU may power off when idle again" }.to_string(), res)
         }
         Cmd::Refresh(p) => {
             settings.refresh = p;
@@ -1011,6 +1060,28 @@ mod win {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(super::WIN_W, super::WIN_H)));
         }
     }
+}
+
+/// The CPU's (current, maximum) sustained power in watts (Linux, no root).
+#[cfg(target_os = "linux")]
+fn cpu_power_now() -> Option<(u32, u32)> {
+    dragonslayer::ec::knobs::cpu_power(std::path::Path::new("/"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_power_now() -> Option<(u32, u32)> {
+    None
+}
+
+/// Whether the NVIDIA GPU is kept awake (Linux, no root).
+#[cfg(target_os = "linux")]
+fn gpu_awake_now() -> Option<bool> {
+    dragonslayer::ec::knobs::gpu_kept_awake(std::path::Path::new("/"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_awake_now() -> Option<bool> {
+    None
 }
 
 /// Linux: why the EC is read-only, if it is (set when it is opened).
@@ -2458,7 +2529,8 @@ impl App {
         }
     }
 
-    fn system(&mut self, p: &Painter, area: Rect, st: Option<&Status>, sys: &SysSnap) {
+    #[allow(clippy::too_many_arguments)]
+    fn system(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, sys: &SysSnap, gpu_awake: Option<bool>) {
         let row_h = 140.0;
         let w4 = (area.width() - 3.0 * GAP) / 4.0;
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * (w4 + GAP), area.top()), vec2(w4, row_h));
@@ -2487,6 +2559,19 @@ impl App {
         let c = cell(2);
         card(p, c);
         card_title(p, c, "Graphics");
+        // Linux: the NVIDIA GPU powers off when idle (no temperature then);
+        // this keeps it on, as Windows does
+        if let Some(awake) = gpu_awake {
+            let sw = Rect::from_min_size(pos2(c.right() - 18.0 - 40.0, c.top() + 13.0), vec2(40.0, 22.0));
+            let label = p.layout_no_wrap("Keep awake".into(), regular(11.5), FAINT);
+            let lr = Rect::from_min_size(pos2(sw.left() - 8.0 - label.size().x, sw.center().y - label.size().y / 2.0), label.size());
+            p.galley(lr.min, label, FAINT);
+            ui.interact(lr.union(sw), Id::new("gpu_awake_tip"), Sense::hover())
+                .on_hover_text("Keeps the GPU powered so its temperature always shows, as on Windows.\nCosts about 11 W at idle and warms the cooler it shares with the CPU.");
+            if switch(ui, sw, Id::new("gpu_awake"), awake, st.is_some()) {
+                self.send(Cmd::GpuAwake(!awake));
+            }
+        }
         if let Some(g) = &sys.gpu {
             big_value(p, c, format!("{:.0}", g.util_pct), "%");
             let watts = g.power_w.map_or(String::new(), |w| format!("  ·  {w:.0} W"));
@@ -2766,7 +2851,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tools(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, s: &Settings, plans: &[power::Plan], active: Option<power::Guid>, camera: bool, can_write: bool) {
+    fn tools(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, s: &Settings, plans: &[power::Plan], active: Option<power::Guid>, camera: bool, cpu: Option<(u32, u32)>, can_write: bool) {
         let w3 = (area.width() - 2.0 * GAP) / 3.0;
         let row_h = 196.0;
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * (w3 + GAP), area.top()), vec2(w3, row_h));
@@ -2816,34 +2901,74 @@ impl App {
         };
         status_line(p, pos2(key.left() + 18.0, key.bottom() - 22.0), msg, col);
 
-        // ---- power plan
-        card_title(p, plan_r, words::PLAN);
-        let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
-        if shown.is_empty() {
-            p.text(plan_r.center(), Align2::CENTER_CENTER, if self.mock { "Not shown in demo mode" } else { "Reading plans..." }, regular(12.5), FAINT);
-        } else {
-            let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
-            let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let sel = shown.iter().position(|pl| Some(pl.guid) == active);
-            let seg = Rect::from_min_size(plan_r.left_top() + vec2(18.0, 54.0), vec2(w3 - 36.0, 38.0));
-            if let Some(i) = segmented(ui, seg, Id::new("plan"), &lrefs, sel, true) {
-                self.send(Cmd::Plan(shown[i].guid));
+        // ---- power plan (Linux, where the CPU's power limit can be set: the
+        // profile and that limit, both ordered low to high)
+        if let Some((now_w, max_w)) = cpu {
+            card_title(p, plan_r, "Power");
+            let row = |y: f32| Rect::from_min_size(plan_r.left_top() + vec2(18.0, y), vec2(w3 - 36.0, 32.0));
+            p.text(plan_r.left_top() + vec2(18.0, 44.0), Align2::LEFT_TOP, "PROFILE", semibold(10.5), FAINT);
+            let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
+            if shown.is_empty() {
+                p.text(row(58.0).center(), Align2::CENTER_CENTER, "Reading profiles...", regular(12.5), FAINT);
+            } else {
+                let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
+                let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let sel = shown.iter().position(|pl| Some(pl.guid) == active);
+                if let Some(i) = segmented(ui, row(58.0), Id::new("plan"), &lrefs, sel, true) {
+                    self.send(Cmd::Plan(shown[i].guid));
+                }
             }
-            let name = plans.iter().find(|pl| Some(pl.guid) == active).map_or("Unknown".to_string(), |pl| pl.name.clone());
-            field(p, plan_r.left_top() + vec2(18.0, 108.0), "ACTIVE PLAN", &name, TEXT);
+            p.text(plan_r.left_top() + vec2(18.0, 102.0), Align2::LEFT_TOP, "CPU POWER", semibold(10.5), FAINT);
+            let opts: Vec<u32> = [25, 35].into_iter().filter(|&w| w < max_w).chain([max_w]).collect();
+            // measured on this laptop (GF63 Thin 10UC, i5-10500H) under full load
+            let hint = match (max_w, now_w) {
+                (45, 45) => "≈ 90 °C under full load".to_string(),
+                (45, 35) => "≈ 83 °C under full load".to_string(),
+                (45, 25) => "≈ 76 °C under full load".to_string(),
+                _ if !opts.contains(&now_w) => format!("now {now_w} W"),
+                _ => String::new(),
+            };
+            p.text(pos2(plan_r.right() - 18.0, plan_r.top() + 102.0), Align2::RIGHT_TOP, hint, regular(11.0), FAINT);
+            let labels: Vec<String> = opts.iter().map(|w| format!("{w} W")).collect();
+            let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let sel = opts.iter().position(|&w| w == now_w);
+            if let Some(i) = segmented(ui, row(116.0), Id::new("cpu_watts"), &lrefs, sel, st.is_some()) {
+                let w = opts[i];
+                self.send(Cmd::CpuPower((w < max_w).then(|| w.min(255) as u8)));
+            }
+            p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, "Lower: cooler and quieter under load, a bit slower", regular(11.5), FAINT);
+        } else {
+            card_title(p, plan_r, words::PLAN);
+            let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
+            if shown.is_empty() {
+                p.text(plan_r.center(), Align2::CENTER_CENTER, if self.mock { "Not shown in demo mode" } else { "Reading plans..." }, regular(12.5), FAINT);
+            } else {
+                let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
+                let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let sel = shown.iter().position(|pl| Some(pl.guid) == active);
+                let seg = Rect::from_min_size(plan_r.left_top() + vec2(18.0, 54.0), vec2(w3 - 36.0, 38.0));
+                if let Some(i) = segmented(ui, seg, Id::new("plan"), &lrefs, sel, true) {
+                    self.send(Cmd::Plan(shown[i].guid));
+                }
+                let name = plans.iter().find(|pl| Some(pl.guid) == active).map_or("Unknown".to_string(), |pl| pl.name.clone());
+                field(p, plan_r.left_top() + vec2(18.0, 108.0), "ACTIVE PLAN", &name, TEXT);
+            }
+            p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, words::PLANS_NOTE, regular(11.5), FAINT);
         }
-        p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, words::PLANS_NOTE, regular(11.5), FAINT);
 
         // ---- scenarios
         card_title(p, scen, "Scenario");
-        p.text(scen.left_top() + vec2(110.0, 18.0), Align2::LEFT_TOP, "one click sets the power plan and the fan together", regular(12.0), FAINT);
+        let scen_note = if cpu.is_some() { "one click sets the power profile, CPU power and fan together" } else { "one click sets the power plan and the fan together" };
+        p.text(scen.left_top() + vec2(110.0, 18.0), Align2::LEFT_TOP, scen_note, regular(12.0), FAINT);
         let tw = (scen.width() - 36.0 - 3.0 * GAP) / 4.0;
         for (i, sc) in Scenario::ALL.into_iter().enumerate() {
             let t = Rect::from_min_size(pos2(scen.left() + 18.0 + i as f32 * (tw + GAP), scen.top() + 50.0), vec2(tw, scen.height() - 68.0));
             let plan = sc.plan(plans);
             let active_now = st.is_some_and(|st| {
                 let fan_ok = if sc.smart() { s.smart } else { !s.smart && st.fan_mode == Ok(sc.fan()) };
-                plan.is_some_and(|pl| Some(pl.guid) == active) && fan_ok && st.cooler_boost == sc.boost()
+                // (Linux: the CPU power limit has to match too)
+                let cpu_ok = cpu.is_none_or(|(now, max)| now == sc.cpu_watts().map_or(max, |w| u32::from(w).min(max)));
+                plan.is_some_and(|pl| Some(pl.guid) == active) && fan_ok && st.cooler_boost == sc.boost() && cpu_ok
             });
             let resp = ui.interact(t, Id::new(("scenario", i)), if can_write { Sense::click() } else { Sense::hover() });
             let hover = can_write && resp.hovered();
@@ -2855,7 +2980,11 @@ impl App {
             p.circle_filled(icon_c, 4.5, col);
             p.text(pos2(t.left() + 44.0, t.top() + 28.0), Align2::LEFT_CENTER, sc.name(), semibold(15.5), TEXT);
             let plan_name = plan.map_or("Balanced".into(), |pl| pl.short());
-            p.text(pos2(t.left() + 18.0, t.top() + 62.0), Align2::LEFT_CENTER, format!("{plan_name} power"), regular(12.5), DIM);
+            let power_line = match cpu {
+                Some((_, max)) => format!("{plan_name} power  ·  {} W CPU", sc.cpu_watts().map_or(max, |w| u32::from(w).min(max))),
+                None => format!("{plan_name} power"),
+            };
+            p.text(pos2(t.left() + 18.0, t.top() + 62.0), Align2::LEFT_CENTER, power_line, regular(12.5), DIM);
             p.text(pos2(t.left() + 18.0, t.top() + 82.0), Align2::LEFT_CENTER, sc.fans_text(), regular(12.5), DIM);
             let blurb = match sc {
                 Scenario::Silent => "Quiet for study and films",
@@ -2895,13 +3024,14 @@ impl App {
         let seg = Rect::from_min_size(heat.left_top() + vec2(18.0, 118.0), vec2(300.0, 38.0));
         let labels: Vec<String> = HEAT_LIMITS.iter().map(|l| format!("{l}°C")).collect();
         let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let sel = HEAT_LIMITS.iter().position(|&l| l == s.heat_limit);
+        // off: no limit lit up (a lit limit looked active); picking one turns it on
+        let sel = HEAT_LIMITS.iter().position(|&l| l == s.heat_limit).filter(|_| s.heat_protect);
         if let Some(i) = segmented(ui, seg, Id::new("heat_limit"), &lrefs, sel, true) {
             self.send(Cmd::HeatLimit(HEAT_LIMITS[i]));
         }
         let hot = st.map(|st| st.cpu_temp_c.max(st.gpu_temp_c));
         let (line, col) = if !s.heat_protect {
-            ("Off".to_string(), FAINT)
+            ("Off  ·  Cooler Boost won't come on by itself: pick a limit".to_string(), FAINT)
         } else if auto_boosted {
             ("Cooling down: Cooler Boost is on".to_string(), WARM)
         } else {
@@ -3161,9 +3291,9 @@ impl eframe::App for App {
                 s.auto_boosted,
             )
         };
-        let (plans, active_plan, camera) = {
+        let (plans, active_plan, camera, cpu_power, gpu_awake) = {
             let s = self.shared.lock().unwrap();
-            (s.plans.clone(), s.active_plan, s.camera)
+            (s.plans.clone(), s.active_plan, s.camera, s.cpu_power, s.gpu_awake)
         };
         fit_zoom(root);
 
@@ -3213,8 +3343,8 @@ impl eframe::App for App {
                     Some(st) => self.fans(ui, &p, area, st, &settings, can_write),
                     None => connecting(&p, area, error.as_deref()),
                 },
-                Tab::Tools => self.tools(ui, &p, area, status.as_ref(), &settings, &plans, active_plan, camera, can_write),
-                Tab::System => self.system(&p, area, status.as_ref(), &sys),
+                Tab::Tools => self.tools(ui, &p, area, status.as_ref(), &settings, &plans, active_plan, camera, cpu_power, can_write),
+                Tab::System => self.system(ui, &p, area, status.as_ref(), &sys, gpu_awake),
                 Tab::Automation => self.automation(ui, &p, area, status.as_ref(), &settings, auto_boosted),
             }
             ui.set_opacity(1.0);

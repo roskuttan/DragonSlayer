@@ -13,6 +13,8 @@
 //! app -> helper:        R <addr>                    -> OK <value>
 //!                       N <start> <len>             -> OK <v> <v> ...
 //!                       W <addr> <value>            -> OK
+//!                       P <watts, decimal; 0 = max> -> OK   (CPU power limit)
+//!                       G <0|1>                     -> OK   (keep the GPU awake)
 //! any request:          -> ERR <kind> <details>
 //! ```
 //!
@@ -27,6 +29,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
 
 use super::backend::{EcBackend, EcError, EcResult};
+use super::knobs::Knobs;
 use super::map::{self, FanCurve};
 use crate::controller::Controller;
 
@@ -71,7 +74,7 @@ fn decode_err(rest: &str) -> EcError {
 // ------------------------------------------------------------ helper side
 
 /// Answers one request line.
-fn answer<B: EcBackend>(ctl: &mut Controller<B>, line: &str) -> String {
+fn answer<B: EcBackend>(ctl: &mut Controller<B>, knobs: &mut Knobs, line: &str) -> String {
     let parts: Vec<&str> = line.split_ascii_whitespace().collect();
     let result: EcResult<String> = match parts.as_slice() {
         ["R", a] => match hex(a) {
@@ -92,6 +95,12 @@ fn answer<B: EcBackend>(ctl: &mut Controller<B>, line: &str) -> String {
             (Some(a), Some(v)) => checked_write(ctl, a, v).map(|()| "OK".to_string()),
             _ => Err(EcError::Io("bad write".into())),
         },
+        // the two non-EC settings; Knobs checks the values
+        ["P", w] => match w.parse::<u32>() {
+            Ok(w) => knobs.set_cpu_watts((w > 0).then_some(w)).map(|()| "OK".to_string()).map_err(EcError::Io),
+            Err(_) => Err(EcError::Io("bad power limit".into())),
+        },
+        ["G", on @ ("0" | "1")] => knobs.set_gpu_awake(*on == "1").map(|()| "OK".to_string()).map_err(EcError::Io),
         _ => Err(EcError::Io("unknown request".into())),
     };
     result.unwrap_or_else(|e| encode_err(&e))
@@ -114,7 +123,7 @@ fn checked_write<B: EcBackend>(ctl: &mut Controller<B>, addr: u8, value: u8) -> 
 /// Serves requests until the app closes the pipe.
 /// `route`: which kernel file the helper reaches the EC through
 /// (`Route::tag`, or "mock").
-pub fn serve<B: EcBackend>(ctl: &mut Controller<B>, read_only_reason: Option<&str>, route: &str, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+pub fn serve<B: EcBackend>(ctl: &mut Controller<B>, knobs: &mut Knobs, read_only_reason: Option<&str>, route: &str, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
     let why = if ctl.can_write() {
         String::new()
     } else {
@@ -127,7 +136,7 @@ pub fn serve<B: EcBackend>(ctl: &mut Controller<B>, read_only_reason: Option<&st
         if line.len() > 64 {
             writeln!(output, "ERR io request too long")?;
         } else {
-            writeln!(output, "{}", answer(ctl, &line))?;
+            writeln!(output, "{}", answer(ctl, knobs, &line))?;
         }
         output.flush()?;
     }
@@ -170,7 +179,7 @@ pub fn helper_main() -> std::process::ExitCode {
             Ok(c) => c,
             Err(e) => return fail(&mut out, &e.to_string()),
         };
-        return match serve(&mut ctl, None, "mock", stdin.lock(), out) {
+        return match serve(&mut ctl, &mut Knobs::default(), None, "mock", stdin.lock(), out) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => std::process::ExitCode::FAILURE,
         };
@@ -181,6 +190,8 @@ pub fn helper_main() -> std::process::ExitCode {
     };
     let why = ec.read_only_reason();
     let route = ec.route().tag();
+    // the CPU power limit and GPU power files: opened now, while root
+    let mut knobs = Knobs::open(std::path::Path::new("/"));
     if let Err(e) = drop_root() {
         return fail(&mut out, &format!("could not drop root rights: {e}"));
     }
@@ -188,7 +199,7 @@ pub fn helper_main() -> std::process::ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&mut out, &e.to_string()),
     };
-    match serve(&mut ctl, why.as_deref(), route, stdin.lock(), out) {
+    match serve(&mut ctl, &mut knobs, why.as_deref(), route, stdin.lock(), out) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(_) => std::process::ExitCode::FAILURE,
     }
@@ -342,6 +353,14 @@ impl EcBackend for HelperEc {
         self.writable
     }
 
+    fn set_cpu_power_limit(&mut self, watts: Option<u32>) -> EcResult<()> {
+        self.request(&format!("P {}", watts.unwrap_or(0))).map(|_| ())
+    }
+
+    fn set_gpu_awake(&mut self, on: bool) -> EcResult<()> {
+        self.request(&format!("G {}", u8::from(on))).map(|_| ())
+    }
+
     fn read_range(&mut self, start: u8, len: usize) -> EcResult<Vec<u8>> {
         if usize::from(start) + len > 256 {
             return Err(EcError::Io("read past end of EC space".into()));
@@ -360,7 +379,7 @@ mod tests {
 
     fn ask(ctl: &mut Controller<MockEc>, lines: &str) -> Vec<String> {
         let mut out = Vec::new();
-        serve(ctl, None, "mock", lines.as_bytes(), &mut out).unwrap();
+        serve(ctl, &mut Knobs::default(), None, "mock", lines.as_bytes(), &mut out).unwrap();
         String::from_utf8(out).unwrap().lines().map(String::from).collect()
     }
 
@@ -396,10 +415,34 @@ mod tests {
     fn unverified_firmware_is_read_only() {
         let mut ctl = Controller::new(MockEc::gf63_idle().with_firmware("17F2EMS1.106")).unwrap();
         let mut out = Vec::new();
-        serve(&mut ctl, Some("not this laptop"), "ecsys", "W f3 80\n".as_bytes(), &mut out).unwrap();
+        serve(&mut ctl, &mut Knobs::default(), Some("not this laptop"), "ecsys", "W f3 80\n".as_bytes(), &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("READY 0\tnot this laptop\tecsys\n"), "{text}");
         assert!(text.contains("ERR fw 17F2EMS1.106"), "{text}");
+    }
+
+    #[test]
+    fn sets_power_limit_and_gpu_power_with_checks() {
+        let root = crate::ec::knobs::tests::fake_sysfs("helper");
+        let mut knobs = Knobs::open(&root);
+        let mut ctl = Controller::new(MockEc::gf63_idle()).unwrap();
+        let mut out = Vec::new();
+        serve(&mut ctl, &mut knobs, None, "mock", "P 25\nP 99\nP 5\nP x\nG 1\nG 2\nP 0\n".as_bytes(), &mut out).unwrap();
+        let r: Vec<String> = String::from_utf8(out).unwrap().lines().map(String::from).collect();
+        assert_eq!(r[1], "OK", "25 W");
+        assert!(r[2].starts_with("ERR io 99 W is outside"), "{}", r[2]);
+        assert!(r[3].starts_with("ERR io 5 W is outside"), "{}", r[3]);
+        assert!(r[4].starts_with("ERR io bad power limit"));
+        assert_eq!(r[5], "OK", "GPU kept awake");
+        assert!(r[6].starts_with("ERR io unknown request"), "only 0 or 1");
+        assert_eq!(r[7], "OK", "back to the CPU's own maximum");
+        assert_eq!(crate::ec::knobs::cpu_power(&root), Some((45, 45)));
+        assert_eq!(crate::ec::knobs::gpu_kept_awake(&root), Some(true));
+        // no knobs (the mock helper): refused, not faked
+        let mut out = Vec::new();
+        serve(&mut ctl, &mut Knobs::default(), None, "mock", "P 25\n".as_bytes(), &mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("ERR io this CPU's power limit can't be changed here"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

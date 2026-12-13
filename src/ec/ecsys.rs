@@ -42,6 +42,8 @@ pub struct EcSysEc {
     writable: bool,
     why_read_only: Option<String>,
     route: Route,
+    /// the CPU power limit and GPU power files (opened when first needed)
+    knobs: Option<super::knobs::Knobs>,
 }
 
 /// Which kernel file reaches the EC.
@@ -168,7 +170,7 @@ impl EcSysEc {
             .write(true)
             .open(dev)
             .map_err(|e| Some(format!("opening {MODULE_DEV}: {e}")))?;
-        Ok(Self { file, path: dev.to_path_buf(), writable: true, why_read_only: None, route: Route::Module })
+        Ok(Self { file, path: dev.to_path_buf(), writable: true, why_read_only: None, route: Route::Module, knobs: None })
     }
 
     fn open_ec_sys() -> EcResult<Self> {
@@ -216,7 +218,7 @@ impl EcSysEc {
             Some(l) if l != "none" => format!("Secure Boot is on: the Linux kernel blocks EC writes (lockdown={l})"),
             _ => "the kernel's ec_sys module was loaded without write support".to_string(),
         });
-        Ok(Self { file, path: path.to_path_buf(), writable, why_read_only, route: Route::EcSys })
+        Ok(Self { file, path: path.to_path_buf(), writable, why_read_only, route: Route::EcSys, knobs: None })
     }
 
     pub fn route(&self) -> Route {
@@ -264,6 +266,16 @@ impl EcBackend for EcSysEc {
 
     fn can_write(&self) -> bool {
         self.writable
+    }
+
+    fn set_cpu_power_limit(&mut self, watts: Option<u32>) -> EcResult<()> {
+        let k = self.knobs.get_or_insert_with(|| super::knobs::Knobs::open(Path::new("/")));
+        k.set_cpu_watts(watts).map_err(EcError::Io)
+    }
+
+    fn set_gpu_awake(&mut self, on: bool) -> EcResult<()> {
+        let k = self.knobs.get_or_insert_with(|| super::knobs::Knobs::open(Path::new("/")));
+        k.set_gpu_awake(on).map_err(EcError::Io)
     }
 
     /// One read for the whole range (the kernel still talks to the EC byte
