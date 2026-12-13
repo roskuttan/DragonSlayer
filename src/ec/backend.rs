@@ -55,6 +55,19 @@ pub trait EcBackend {
         true
     }
 
+    /// Linux: the CPU's sustained power limit (RAPL PL1) in watts; None =
+    /// the CPU's own maximum. Not an EC setting, but it needs root like the
+    /// EC, so the Linux backends carry it. Other backends can't.
+    fn set_cpu_power_limit(&mut self, _watts: Option<u32>) -> EcResult<()> {
+        Err(EcError::Io("a CPU power limit isn't supported here".into()))
+    }
+
+    /// Linux: keep the NVIDIA GPU powered (true), or let it power off when
+    /// idle (false, the driver's default). Other backends can't.
+    fn set_gpu_awake(&mut self, _on: bool) -> EcResult<()> {
+        Err(EcError::Io("keeping the GPU awake isn't supported here".into()))
+    }
+
     fn read_range(&mut self, start: u8, len: usize) -> EcResult<Vec<u8>> {
         (0..len)
             .map(|i| {

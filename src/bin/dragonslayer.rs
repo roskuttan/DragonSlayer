@@ -27,7 +27,13 @@ use dragonslayer::ec::open_hardware;
 use dragonslayer::power::{self, Level};
 use dragonslayer::settings::{HEAT_LIMITS, Refresh, Settings};
 use dragonslayer::{display, history, smart, sysinfo, winkey};
+#[cfg(target_os = "linux")]
+use linux_tray::{TrayIcon, TrayMenu, make_tray};
+#[cfg(target_os = "linux")]
+use tray_icon::menu::MenuId;
+#[cfg(windows)]
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+#[cfg(windows)]
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // ------------------------------------------------------------------ design
@@ -56,6 +62,69 @@ const GPU_C: Color32 = Color32::from_rgb(70, 190, 255);
 const T_MIN: f32 = 30.0;
 const T_MAX: f32 = 100.0;
 const HISTORY: usize = 120; // seconds in the chart
+
+/// Linux: Smart mode only steers (and learns) while it can set the fan.
+/// With Secure Boot on, Linux keeps the EC read-only, and Smart mode would
+/// otherwise learn as if its speeds were running. (Windows keeps its
+/// original behaviour.)
+const SMART_NEEDS_WRITE: bool = cfg!(target_os = "linux");
+
+/// Linux: the NVIDIA GPU powers off completely while nothing uses it
+/// (runtime D3), and the EC then reports its temperature as 0. That is shown
+/// as "Off", not as 0°C; the real temperature is back the moment it wakes.
+/// (Windows keeps its original display.)
+const GPU_ZERO_IS_OFF: bool = cfg!(target_os = "linux");
+
+/// True if a GPU temperature reading means "powered off".
+fn gpu_off(temp: u8) -> bool {
+    GPU_ZERO_IS_OFF && temp == 0
+}
+
+/// The few words that differ between the Windows and Linux versions.
+#[cfg(windows)]
+mod words {
+    pub const OS_CAPS: &str = "WINDOWS";
+    pub const AUTOSTART: &str = "Start with Windows";
+    pub const AUTOSTART_CAPS: &str = "START WITH WINDOWS";
+    pub const WILL_START: &str = "Will start with Windows";
+    pub const WONT_START: &str = "Won't start with Windows";
+    pub const NO_CAMERA: &str = "Power on, but Windows sees no camera";
+    pub const KEY: &str = "Windows key";
+    pub const KEY_LOCK: &str = "Windows key lock";
+    pub const KEY_BLOCKS: &str = "Blocks the Windows key so a stray press";
+    pub const KEY_LOCKED: &str = "Locked  ·  Win+L, Win+D etc. are off too";
+    pub const PLAN: &str = "Power plan";
+    pub const PLANS_NOTE: &str = "Windows' own power plans: how hard the CPU may boost";
+
+    /// The settings path as shown in the app.
+    pub fn short_path(path: String) -> String {
+        path.replace(&std::env::var("APPDATA").unwrap_or_default(), "%APPDATA%")
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod words {
+    pub const OS_CAPS: &str = "LINUX";
+    pub const AUTOSTART: &str = "Start at login";
+    pub const AUTOSTART_CAPS: &str = "START AT LOGIN";
+    pub const WILL_START: &str = "Will start at login";
+    pub const WONT_START: &str = "Won't start at login";
+    pub const NO_CAMERA: &str = "Power on, but Linux sees no camera";
+    pub const KEY: &str = "Super key";
+    pub const KEY_LOCK: &str = "Super key lock";
+    pub const KEY_BLOCKS: &str = "Blocks the Super key so a stray press";
+    pub const KEY_LOCKED: &str = "Locked  ·  Super won't open Activities";
+    pub const PLAN: &str = "Power profile";
+    pub const PLANS_NOTE: &str = "Linux power profiles: how hard the CPU may boost";
+
+    /// The settings path as shown in the app (~ for your home folder).
+    pub fn short_path(path: String) -> String {
+        match std::env::var("HOME") {
+            Ok(home) if !home.is_empty() && path.starts_with(&home) => format!("~{}", &path[home.len()..]),
+            _ => path,
+        }
+    }
+}
 
 fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
@@ -108,6 +177,10 @@ enum Cmd {
     /// Throw away everything Smart mode has learned
     SmartForget,
     Refresh(Refresh),
+    /// Linux: the CPU's sustained power limit in watts (None = full).
+    CpuPower(Option<u8>),
+    /// Linux: keep the NVIDIA GPU powered so its temperature always shows.
+    GpuAwake(bool),
     /// Quit: restore MSI's curve if Smart was steering, then report back.
     HandBack(mpsc::Sender<()>),
 }
@@ -147,6 +220,18 @@ impl Scenario {
     /// Smart mode runs the fan in this scenario.
     fn smart(self) -> bool {
         matches!(self, Self::Balanced | Self::Performance)
+    }
+
+    /// Linux: the CPU's sustained power limit for this scenario (None =
+    /// full). Measured under full load: 25 W about 76 °C, 35 W about 83 °C,
+    /// full (45 W) about 90 °C.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn cpu_watts(self) -> Option<u8> {
+        match self {
+            Self::Silent => Some(25),
+            Self::Balanced => Some(35),
+            Self::Performance | Self::Extreme => None,
+        }
     }
 
     fn boost(self) -> bool {
@@ -194,6 +279,11 @@ struct Shared {
     plans: Vec<power::Plan>,
     active_plan: Option<power::Guid>,
     camera: bool,
+    /// Linux: (current, maximum) sustained CPU power in watts; None where it
+    /// can't be read (Windows, demo, no RAPL)
+    cpu_power: Option<(u32, u32)>,
+    /// Linux: the NVIDIA GPU is kept awake (None: no NVIDIA GPU, or Windows)
+    gpu_awake: Option<bool>,
     /// Smart fan mode: what it decided this second (None while it is off)
     smart: Option<smart::Decision>,
     brain: BrainView,
@@ -377,6 +467,8 @@ fn spawn_worker<B: EcBackend + 'static>(
             let plans = (persist && tick.is_multiple_of(10)).then(power::plans);
             let active_plan = if persist { power::active() } else { None };
             let camera = tick.is_multiple_of(3).then(sysinfo::camera_present);
+            let cpu_power = if persist { cpu_power_now() } else { None };
+            let gpu_awake = if persist { gpu_awake_now() } else { None };
             tick = tick.wrapping_add(1);
 
             let mut status = ctl.status();
@@ -446,14 +538,14 @@ fn spawn_worker<B: EcBackend + 'static>(
             }
             let mut decision = None;
             // the program in front and its own CPU use (never this app itself)
-            let front = if !settings.smart {
+            let front = if !settings.smart || (SMART_NEEDS_WRITE && !ctl.can_write()) {
                 None
             } else if persist {
                 front_app.sample()
             } else {
                 Some(("chrome.exe".to_string(), cpu_load))
             };
-            if settings.smart && let Ok(st) = &status {
+            if settings.smart && (ctl.can_write() || !SMART_NEEDS_WRITE) && let Ok(st) = &status {
                 let sample = smart::Sample {
                     cpu_temp: f32::from(st.cpu_temp_c),
                     gpu_temp: f32::from(st.gpu_temp_c),
@@ -533,6 +625,8 @@ fn spawn_worker<B: EcBackend + 'static>(
             if let Some(c) = camera {
                 s.camera = c;
             }
+            s.cpu_power = cpu_power;
+            s.gpu_awake = gpu_awake;
             if let Some((m, ok)) = auto_msg {
                 s.message = Some((m, ok, Instant::now()));
             }
@@ -604,7 +698,7 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
         Cmd::Plan(g) => {
             let name = power::plans().into_iter().find(|p| p.guid == g).map_or("?".into(), |p| p.name);
             let res = if real { power::activate(&g) } else { Ok(()) };
-            (format!("Power plan: {name}"), res)
+            (format!("{}: {name}", words::PLAN), res)
         }
         Cmd::Scenario(sc) => {
             let mut errs = Vec::new();
@@ -617,6 +711,13 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
                         }
                     }
                     None => errs.push("no matching power plan".into()),
+                }
+            }
+            // Linux: the CPU power limit goes with the scenario
+            if real && cpu_power_now().is_some() {
+                match ctl.backend().set_cpu_power_limit(sc.cpu_watts().map(u32::from)) {
+                    Ok(()) => settings.cpu_watts = sc.cpu_watts(),
+                    Err(e) => errs.push(e.to_string()),
                 }
             }
             // Balanced and Performance leave the fan to Smart mode
@@ -638,7 +739,7 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
         }
         Cmd::WinLock(on) => {
             settings.win_lock = on;
-            (format!("Windows key {}", if on { "locked" } else { "unlocked" }), Ok(()))
+            (format!("{} {}", words::KEY, if on { "locked" } else { "unlocked" }), Ok(()))
         }
         Cmd::Boost(on) => {
             let res = r(ctl.set_cooler_boost(on));
@@ -665,9 +766,12 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
             settings.heat_protect = on;
             (format!("Heat protection {}", if on { "on" } else { "off" }), Ok(()))
         }
+        // picking a limit means "protect at this temperature": it also
+        // turns heat protection on (it used to only store the limit)
         Cmd::HeatLimit(l) => {
             settings.heat_limit = l;
-            (format!("Heat protection limit {l}°C"), Ok(()))
+            let was_on = std::mem::replace(&mut settings.heat_protect, true);
+            (if was_on { format!("Heat protection limit {l}°C") } else { format!("Heat protection on at {l}°C") }, Ok(()))
         }
         Cmd::BatteryQuiet(on) => {
             settings.battery_quiet = on;
@@ -709,6 +813,20 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
             *brain = smart::Brain::default();
             ("Smart mode forgot everything it learned".to_string(), Ok(()))
         }
+        Cmd::CpuPower(w) => {
+            let res = if real { r(ctl.backend().set_cpu_power_limit(w.map(u32::from))) } else { Ok(()) };
+            if res.is_ok() {
+                settings.cpu_watts = w;
+            }
+            (w.map_or_else(|| "CPU power: full".to_string(), |w| format!("CPU power limited to {w} W")), res)
+        }
+        Cmd::GpuAwake(on) => {
+            let res = if real { r(ctl.backend().set_gpu_awake(on)) } else { Ok(()) };
+            if res.is_ok() {
+                settings.gpu_awake = on;
+            }
+            (if on { "GPU kept awake: its temperature always shows" } else { "GPU may power off when idle again" }.to_string(), res)
+        }
         Cmd::Refresh(p) => {
             settings.refresh = p;
             let what = match p {
@@ -722,6 +840,7 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
 }
 
 /// True if Dragon Center's app or its central service is running.
+#[cfg(windows)]
 fn dragon_center_running() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -735,8 +854,15 @@ fn dragon_center_running() -> bool {
     })
 }
 
+/// There is no Dragon Center on Linux.
+#[cfg(target_os = "linux")]
+fn dragon_center_running() -> bool {
+    false
+}
+
 // -------------------------------------------------- Windows 11 round corners
 
+#[cfg(windows)]
 mod win {
     use std::ffi::c_void;
     use std::sync::Mutex;
@@ -879,11 +1005,111 @@ mod win {
     }
 }
 
+/// Linux: the window manager draws nothing around the window and handles
+/// maximise itself (it knows where the panels are); the app only has to
+/// let the fixed-size window grow while maximised.
+#[cfg(target_os = "linux")]
+mod win {
+    use eframe::egui::{self, ViewportCommand};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static CTX: OnceLock<egui::Context> = OnceLock::new();
+    /// None: fixed size. Some(when, seen): made resizable to maximise at
+    /// `when`; `seen` once the window manager did maximise it.
+    static GROWN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+    pub fn init(ctx: &egui::Context) {
+        let _ = CTX.set(ctx.clone());
+    }
+
+    /// (Windows 11 only.)
+    pub fn round_corners() {}
+
+    /// The window manager's own maximise is used, so egui knows its state.
+    pub fn is_maximised() -> bool {
+        false
+    }
+
+    pub fn set_maximised(on: bool) {
+        let Some(ctx) = CTX.get() else { return };
+        if on {
+            // a window of fixed size can't be maximised: let it grow first
+            *GROWN.lock().unwrap() = Some((Instant::now(), false));
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(true));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        }
+    }
+
+    /// (The window manager restores a maximised window being dragged.)
+    pub fn restore_under_cursor() {}
+
+    /// Every frame: back to a fixed size once restored (or if the window
+    /// manager never maximised it).
+    pub fn tick(ctx: &egui::Context) {
+        let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut g = GROWN.lock().unwrap();
+        let Some((since, seen)) = *g else { return };
+        if maxed {
+            *g = Some((since, true));
+        } else if seen || since.elapsed().as_secs_f32() > 2.0 {
+            *g = None;
+            ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(super::WIN_W, super::WIN_H)));
+        }
+    }
+}
+
+/// The CPU's (current, maximum) sustained power in watts (Linux, no root).
+#[cfg(target_os = "linux")]
+fn cpu_power_now() -> Option<(u32, u32)> {
+    dragonslayer::ec::knobs::cpu_power(std::path::Path::new("/"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_power_now() -> Option<(u32, u32)> {
+    None
+}
+
+/// Whether the NVIDIA GPU is kept awake (Linux, no root).
+#[cfg(target_os = "linux")]
+fn gpu_awake_now() -> Option<bool> {
+    dragonslayer::ec::knobs::gpu_kept_awake(std::path::Path::new("/"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_awake_now() -> Option<bool> {
+    None
+}
+
+/// Linux: why the EC is read-only, if it is (set when it is opened).
+#[cfg(target_os = "linux")]
+static READ_ONLY_WHY: Mutex<Option<String>> = Mutex::new(None);
+
+/// The footer's note while the app can only read.
+#[cfg(windows)]
+fn read_only_text() -> String {
+    "Read-only mode".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn read_only_text() -> String {
+    match READ_ONLY_WHY.lock().unwrap().as_deref() {
+        Some(why) if why.contains("enroll") => "Read-only: enroll the EC module's Secure Boot key to allow changes (see README)".to_string(),
+        Some(why) if why.contains("Secure Boot") => "Read-only: Secure Boot blocks EC writes on Linux (see README)".to_string(),
+        Some(why) if !why.is_empty() => format!("Read-only: {why}"),
+        _ => "Read-only mode".to_string(),
+    }
+}
+
 // --------------------------------------------------------------------- app
 
 /// The app needs admin rights (PawnIO). True if THIS process should run it;
 /// false if it handed off: a copy already running shows itself, or an admin
 /// copy is being started (task "DragonSlayer Open", else one UAC prompt).
+#[cfg(windows)]
 fn launch_or_continue(args: &[String]) -> bool {
     use dragonslayer::elevation;
     // we were clicked, so we may pass the right to come to the front on
@@ -900,6 +1126,29 @@ fn launch_or_continue(args: &[String]) -> bool {
     // no task yet (first run, or not installed under Program Files): ask once
     elevation::relaunch_as_admin(args);
     false
+}
+
+/// Linux: the app itself never needs root (its EC helper does), so the only
+/// hand-off is to a copy that is already running.
+#[cfg(target_os = "linux")]
+fn launch_or_continue(_args: &[String]) -> bool {
+    !dragonslayer::elevation::signal_existing()
+}
+
+/// Linux window setup: the app id ties the window to its desktop entry
+/// (icon, name in the dock), and the X11 backend is used, through XWayland
+/// on a Wayland desktop: Wayland doesn't let an app hide its window to the
+/// tray, start hidden, or bring itself back to the front.
+#[cfg(target_os = "linux")]
+fn linux_options(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
+    options.viewport = options.viewport.with_app_id("dragonslayer");
+    if std::env::var_os("DISPLAY").is_some() {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            b.with_x11();
+        }));
+    }
+    options
 }
 
 fn main() -> eframe::Result {
@@ -932,6 +1181,8 @@ fn main() -> eframe::Result {
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    let options = linux_options(options);
     eframe::run_native(
         "DragonSlayer",
         options,
@@ -946,9 +1197,12 @@ fn main() -> eframe::Result {
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let load = |f: &str| std::fs::read(format!(r"C:\Windows\Fonts\{f}")).ok();
-    if let Some(b) = load("segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(b)));
+    #[cfg(windows)]
+    let load = |f: &str| std::fs::read(format!(r"C:\Windows\Fonts\{f}")).ok().map(FontData::from_owned);
+    #[cfg(target_os = "linux")]
+    let load = linux_font;
+    if let Some(fd) = load("segoeui.ttf") {
+        fonts.font_data.insert("segoe".into(), Arc::new(fd));
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
             list.insert(0, "segoe".into());
         }
@@ -956,14 +1210,32 @@ fn setup_fonts(ctx: &egui::Context) {
     let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     for (key, file) in [("semibold", "seguisb.ttf"), ("bold", "segoeuib.ttf")] {
         let mut list = Vec::new();
-        if let Some(b) = load(file) {
-            fonts.font_data.insert(key.into(), Arc::new(FontData::from_owned(b)));
+        if let Some(fd) = load(file) {
+            fonts.font_data.insert(key.into(), Arc::new(fd));
             list.push(key.to_string());
         }
         list.extend(fallback.iter().cloned());
         fonts.families.insert(FontFamily::Name(key.into()), list);
     }
     ctx.set_fonts(fonts);
+}
+
+/// Linux: the closest system font to each Segoe UI weight the design uses
+/// (Ubuntu, then Noto Sans, then DejaVu Sans), from fixed system folders.
+/// Recent Ubuntu ships one variable font for every weight: the weight is
+/// picked through its `wght` axis (static fonts simply ignore it).
+#[cfg(target_os = "linux")]
+fn linux_font(segoe: &str) -> Option<FontData> {
+    const DIRS: [&str; 3] = ["/usr/share/fonts/truetype/ubuntu", "/usr/share/fonts/truetype/noto", "/usr/share/fonts/truetype/dejavu"];
+    let (names, weight): (&[&str], f32) = match segoe {
+        "segoeui.ttf" => (&["Ubuntu-R.ttf", "NotoSans-Regular.ttf", "DejaVuSans.ttf"], 400.0),
+        "seguisb.ttf" => (&["Ubuntu-M.ttf", "NotoSans-SemiBold.ttf", "NotoSans-Medium.ttf", "DejaVuSans-Bold.ttf"], 600.0),
+        "segoeuib.ttf" => (&["Ubuntu-B.ttf", "NotoSans-Bold.ttf", "DejaVuSans-Bold.ttf"], 700.0),
+        _ => return None,
+    };
+    let bytes = names.iter().find_map(|n| DIRS.iter().find_map(|d| std::fs::read(std::path::Path::new(d).join(n)).ok()))?;
+    let coords = egui::epaint::text::VariationCoords::new([(b"wght", weight)]);
+    Some(FontData::from_owned(bytes).tweak(egui::FontTweak { coords, ..Default::default() }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -977,10 +1249,13 @@ enum Tab {
 
 /// What the tray reports back (delivered from the tray's own callbacks).
 enum TrayMsg {
+    /// (Linux trays report no clicks, only menu picks)
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Show,
     Menu(MenuId),
 }
 
+#[cfg(windows)]
 struct TrayMenu {
     open: MenuId,
     boost: CheckMenuItem,
@@ -990,6 +1265,7 @@ struct TrayMenu {
 
 /// Tray icon with a quick menu. Clicks wake the UI immediately, even while
 /// the window is hidden.
+#[cfg(windows)]
 fn make_tray(ctx: &egui::Context) -> Option<(TrayIcon, TrayMenu, mpsc::Receiver<TrayMsg>)> {
     let open = MenuItem::new("Open DragonSlayer", true, None);
     let boost = CheckMenuItem::new("Cooler Boost", true, false, None);
@@ -1029,6 +1305,152 @@ fn make_tray(ctx: &egui::Context) -> Option<(TrayIcon, TrayMenu, mpsc::Receiver<
     Some((tray, ids, rx))
 }
 
+/// Linux tray: an AppIndicator (GNOME shows it with Ubuntu's AppIndicator
+/// extension; KDE and others natively). GTK runs it on its own thread, so
+/// the app holds stand-ins with the same methods it uses on Windows, and
+/// changes are posted to that thread.
+///
+/// AppIndicators have no tooltip and no click events: the menu's first,
+/// greyed line shows what the tooltip shows on Windows, and the menu's
+/// "Open DragonSlayer" opens the window.
+#[cfg(target_os = "linux")]
+mod linux_tray {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use eframe::egui;
+    use tray_icon::TrayIconBuilder;
+    use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+
+    use super::TrayMsg;
+
+    /// What lives on the GTK thread.
+    struct Gtk {
+        _tray: tray_icon::TrayIcon,
+        status: MenuItem,
+        boost: CheckMenuItem,
+        silent: CheckMenuItem,
+    }
+
+    thread_local! {
+        static GTK: RefCell<Option<Gtk>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` on the GTK thread.
+    fn post(f: impl FnOnce(&Gtk) + Send + 'static) {
+        gtk::glib::MainContext::default().invoke(move || {
+            GTK.with(|g| {
+                if let Some(g) = &*g.borrow() {
+                    f(g);
+                }
+            });
+        });
+    }
+
+    pub struct TrayIcon;
+
+    impl TrayIcon {
+        /// "DragonSlayer\nCPU 52°C  ·  GPU 47°C\nFan Smart  ·  2,400 RPM"
+        /// becomes the menu's status line.
+        pub fn set_tooltip(&self, tip: Option<&str>) -> Result<(), ()> {
+            let text = tip.unwrap_or_default().lines().skip(1).collect::<Vec<_>>().join("  ·  ");
+            post(move |g| g.status.set_text(&text));
+            Ok(())
+        }
+    }
+
+    pub struct CheckItem {
+        id: MenuId,
+        checked: Arc<AtomicBool>,
+        boost: bool,
+    }
+
+    impl CheckItem {
+        pub fn id(&self) -> &MenuId {
+            &self.id
+        }
+
+        pub fn is_checked(&self) -> bool {
+            self.checked.load(Ordering::Relaxed)
+        }
+
+        pub fn set_checked(&self, on: bool) {
+            self.checked.store(on, Ordering::Relaxed);
+            let boost = self.boost;
+            post(move |g| if boost { g.boost.set_checked(on) } else { g.silent.set_checked(on) });
+        }
+    }
+
+    pub struct TrayMenu {
+        pub open: MenuId,
+        pub boost: CheckItem,
+        pub silent: CheckItem,
+        pub quit: MenuId,
+    }
+
+    /// Tray icon with a quick menu. Picks wake the UI immediately, even
+    /// while the window is hidden. None if there is no tray (no GTK).
+    pub fn make_tray(ctx: &egui::Context) -> Option<(TrayIcon, TrayMenu, mpsc::Receiver<TrayMsg>)> {
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let boost_on = Arc::new(AtomicBool::new(false));
+        let silent_on = Arc::new(AtomicBool::new(false));
+        let (b2, s2, c) = (boost_on.clone(), silent_on.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("tray".into())
+            .spawn(move || {
+                let built = (|| {
+                    gtk::init().ok()?;
+                    let status = MenuItem::new("DragonSlayer", false, None);
+                    let open = MenuItem::new("Open DragonSlayer", true, None);
+                    let boost = CheckMenuItem::new("Cooler Boost", true, false, None);
+                    let silent = CheckMenuItem::new("Silent fan", true, false, None);
+                    let quit = MenuItem::new("Quit", true, None);
+                    let menu = Menu::new();
+                    for item in [&status as &dyn IsMenuItem, &PredefinedMenuItem::separator(), &open, &PredefinedMenuItem::separator(), &boost, &silent, &PredefinedMenuItem::separator(), &quit] {
+                        menu.append(item).ok()?;
+                    }
+                    let icon = tray_icon::Icon::from_rgba(dragonslayer::icon::rgba(32), 32, 32).ok()?;
+                    let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("DragonSlayer").with_icon(icon).build().ok()?;
+                    let ids = (open.id().clone(), boost.id().clone(), silent.id().clone(), quit.id().clone());
+                    GTK.with(|g| *g.borrow_mut() = Some(Gtk { _tray: tray, status, boost, silent }));
+                    Some(ids)
+                })();
+                let Some(ids) = built else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                let (boost_id, silent_id) = (ids.1.clone(), ids.2.clone());
+                MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+                    // on this (GTK) thread: note the new check marks first
+                    GTK.with(|g| {
+                        if let Some(g) = &*g.borrow() {
+                            if e.id == boost_id {
+                                b2.store(g.boost.is_checked(), Ordering::Relaxed);
+                            } else if e.id == silent_id {
+                                s2.store(g.silent.is_checked(), Ordering::Relaxed);
+                            }
+                        }
+                    });
+                    let _ = tx.send(TrayMsg::Menu(e.id));
+                    c.request_repaint();
+                }));
+                let _ = ready_tx.send(Some(ids));
+                gtk::main();
+            })
+            .ok()?;
+        let (open, boost, silent, quit) = ready_rx.recv().ok()??;
+        let menu = TrayMenu {
+            open,
+            boost: CheckItem { id: boost, checked: boost_on, boost: true },
+            silent: CheckItem { id: silent, checked: silent_on, boost: false },
+            quit,
+        };
+        Some((TrayIcon, menu, rx))
+    }
+}
+
 struct App {
     /// set when another launch of the app asks this copy to show itself
     show_req: Arc<AtomicBool>,
@@ -1060,6 +1482,8 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, mock: bool, startup: bool) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         setup_fonts(&cc.egui_ctx);
+        #[cfg(target_os = "linux")]
+        win::init(&cc.egui_ctx);
         let tray = make_tray(&cc.egui_ctx);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::channel();
@@ -1070,6 +1494,10 @@ impl App {
             let open = || {
                 open_hardware("auto").map(|h| {
                     let name = h.name();
+                    #[cfg(target_os = "linux")]
+                    {
+                        *READ_ONLY_WHY.lock().unwrap() = h.read_only_reason();
+                    }
                     (h, name)
                 })
             };
@@ -1255,9 +1683,9 @@ impl App {
         let msg = match result {
             Ok(()) => {
                 self.autostart = want;
-                (if want { "Will start with Windows" } else { "Won't start with Windows" }.to_string(), true)
+                (if want { words::WILL_START } else { words::WONT_START }.to_string(), true)
             }
-            Err(e) => (format!("Start with Windows failed: {e}"), false),
+            Err(e) => (format!("{} failed: {e}", words::AUTOSTART), false),
         };
         self.shared.lock().unwrap().message = Some((msg.0, msg.1, Instant::now()));
     }
@@ -1345,9 +1773,10 @@ fn ease(ctx: &egui::Context, id: Id, target: f32, tau: f32) -> f32 {
 /// Temperature gauge sized to its column. `now` (seconds) drives the
 /// animation: a pulse ring on the arc's tip (faster and wider when hot) and
 /// a shine that runs along the filled arc. `target` is the fan speed this
-/// sensor's curve asks for, shown underneath.
+/// sensor's curve asks for, shown underneath. `off`: the sensor's chip is
+/// powered off (Linux GPU asleep), so there is no reading.
 #[allow(clippy::too_many_arguments)]
-fn gauge(ui: &Ui, r: Rect, id: Id, name: &str, accent: Color32, temp: u8, target: u8, now: f64) {
+fn gauge(ui: &Ui, r: Rect, id: Id, name: &str, accent: Color32, temp: u8, off: bool, target: u8, now: f64) {
     let p = ui.painter();
     let shown = ease(ui.ctx(), id, temp as f32, 0.25);
     let target_shown = ease(ui.ctx(), id.with("target"), target as f32, 0.25);
@@ -1397,20 +1826,26 @@ fn gauge(ui: &Ui, r: Rect, id: Id, name: &str, accent: Color32, temp: u8, target
     // centre
     p.circle_filled(c + vec2(-16.0, -34.0 * k), 3.5, accent);
     p.text(c + vec2(-8.0, -34.0 * k), Align2::LEFT_CENTER, name, semibold(13.0), DIM);
+    if off {
+        p.text(c + vec2(0.0, 2.0 * k), Align2::CENTER_CENTER, "Off", bold(34.0 * k), DIM);
+        p.text(c + vec2(0.0, 30.0 * k), Align2::CENTER_CENTER, "Sleeping", semibold(12.0), FAINT);
+    }
     let num = p.layout_no_wrap(format!("{}", shown.round() as i32), bold(44.0 * k), TEXT);
     let unit = p.layout_no_wrap("°C".into(), semibold(15.0 * k.max(0.85)), DIM);
     let total = num.size().x + 2.0 + unit.size().x;
     let x0 = c.x - total / 2.0;
     let ny = c.y - num.size().y / 2.0 + 2.0;
     let num_w = num.size().x;
-    p.galley(pos2(x0, ny), num, TEXT);
-    p.galley(pos2(x0 + num_w + 2.0, ny + 9.0 * k), unit, DIM);
     let word = match shown {
         t if t < 60.0 => "Cool",
         t if t < 80.0 => "Warm",
         _ => "Hot",
     };
-    p.text(c + vec2(0.0, 30.0 * k), Align2::CENTER_CENTER, word, semibold(12.0), heat(f));
+    if !off {
+        p.galley(pos2(x0, ny), num, TEXT);
+        p.galley(pos2(x0 + num_w + 2.0, ny + 9.0 * k), unit, DIM);
+        p.text(c + vec2(0.0, 30.0 * k), Align2::CENTER_CENTER, word, semibold(12.0), heat(f));
+    }
 
     // what this sensor's curve asks the (one) fan for
     let y = c.y + rad + 34.0;
@@ -1540,27 +1975,42 @@ fn chart(p: &Painter, r: Rect, history: &VecDeque<(u8, u8)>) {
     let step = plot.width() / (HISTORY - 1) as f32;
     let x0 = plot.right() - step * (history.len() - 1) as f32;
     for (idx, col) in [(1usize, GPU_C), (0, CPU_C)] {
-        let pts: Vec<Pos2> = history
-            .iter()
-            .enumerate()
-            .map(|(i, &(c, g))| pos2(x0 + i as f32 * step, y(if idx == 0 { c } else { g } as f32)))
-            .collect();
-        // area fill
-        let mut m = Mesh::default();
-        for (i, pt) in pts.iter().enumerate() {
-            m.colored_vertex(*pt, col.gamma_multiply(if idx == 0 { 0.16 } else { 0.10 }));
-            m.colored_vertex(pos2(pt.x, plot.bottom()), Color32::TRANSPARENT);
-            if i > 0 {
-                let b = (2 * i) as u32;
-                m.add_triangle(b - 2, b - 1, b);
-                m.add_triangle(b - 1, b + 1, b);
+        // one run of points per stretch with a reading (the GPU line breaks
+        // while the GPU is off)
+        let mut runs: Vec<Vec<Pos2>> = vec![Vec::new()];
+        for (i, &(c, g)) in history.iter().enumerate() {
+            if idx == 1 && gpu_off(g) {
+                runs.push(Vec::new());
+            } else {
+                runs.last_mut().unwrap().push(pos2(x0 + i as f32 * step, y(if idx == 0 { c } else { g } as f32)));
             }
         }
-        p.add(Shape::mesh(m));
-        let last = *pts.last().unwrap();
-        p.add(Shape::line(pts, Stroke::new(2.0, col)));
-        p.circle_filled(last, 8.0, col.gamma_multiply(0.2));
-        p.circle_filled(last, 4.0, col);
+        let off_now = idx == 1 && history.back().is_some_and(|&(_, g)| gpu_off(g));
+        let n = runs.len();
+        for (ri, pts) in runs.into_iter().enumerate() {
+            if pts.len() < 2 {
+                continue;
+            }
+            let newest = ri == n - 1 && !off_now;
+            // area fill
+            let mut m = Mesh::default();
+            for (i, pt) in pts.iter().enumerate() {
+                m.colored_vertex(*pt, col.gamma_multiply(if idx == 0 { 0.16 } else { 0.10 }));
+                m.colored_vertex(pos2(pt.x, plot.bottom()), Color32::TRANSPARENT);
+                if i > 0 {
+                    let b = (2 * i) as u32;
+                    m.add_triangle(b - 2, b - 1, b);
+                    m.add_triangle(b - 1, b + 1, b);
+                }
+            }
+            p.add(Shape::mesh(m));
+            let last = *pts.last().unwrap();
+            p.add(Shape::line(pts, Stroke::new(2.0, col)));
+            if newest {
+                p.circle_filled(last, 8.0, col.gamma_multiply(0.2));
+                p.circle_filled(last, 4.0, col);
+            }
+        }
     }
 }
 
@@ -1673,6 +2123,8 @@ fn switch(ui: &mut Ui, r: Rect, id: Id, on: bool, enabled: bool) -> bool {
 /// the cards; back to 1x when restored.
 fn fit_zoom(root: &Ui) {
     let ctx = root.ctx();
+    #[cfg(target_os = "linux")]
+    win::tick(ctx);
     let maxed = win::is_maximised() || ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let want = if maxed {
         let native = ctx.native_pixels_per_point().unwrap_or(1.0);
@@ -1985,8 +2437,8 @@ impl App {
         let side = 165.0;
         let mid = hero.width() - 2.0 * side;
         let gtop = hero.min + vec2(0.0, 24.0);
-        gauge(ui, Rect::from_min_size(gtop, vec2(side, 240.0)), Id::new("g_cpu"), "CPU", CPU_C, st.cpu_temp_c, st.cpu_fan_pct, now);
-        gauge(ui, Rect::from_min_size(gtop + vec2(side + mid, 0.0), vec2(side, 240.0)), Id::new("g_gpu"), "GPU", GPU_C, st.gpu_temp_c, st.gpu_fan_pct, now);
+        gauge(ui, Rect::from_min_size(gtop, vec2(side, 240.0)), Id::new("g_cpu"), "CPU", CPU_C, st.cpu_temp_c, false, st.cpu_fan_pct, now);
+        gauge(ui, Rect::from_min_size(gtop + vec2(side + mid, 0.0), vec2(side, 240.0)), Id::new("g_gpu"), "GPU", GPU_C, st.gpu_temp_c, gpu_off(st.gpu_temp_c), st.gpu_fan_pct, now);
 
         let rpm = ease(ui.ctx(), Id::new("rpm"), f32::from(st.fan_rpm), 0.35);
         // spin: locked to the tachometer, in exact SLOW_MO slow motion (one
@@ -2009,9 +2461,10 @@ impl App {
         // mode chip
         let (mode, col) = if st.cooler_boost {
             ("COOLER BOOST".to_string(), ACCENT)
-        } else if smart_on {
+        } else if smart_on && (smart_now.is_some() || !SMART_NEEDS_WRITE) {
             (format!("SMART  ·  {}%", smart_now.as_ref().map_or(0, |d| d.fan_pct)), COOL)
         } else {
+            // (Linux: Smart mode that can't steer shows the fan's real mode)
             (st.fan_mode.map_or("FAN", fan_name).to_uppercase(), DIM)
         };
         let g = p.layout_no_wrap(mode, semibold(10.5), col);
@@ -2076,7 +2529,8 @@ impl App {
         }
     }
 
-    fn system(&mut self, p: &Painter, area: Rect, st: Option<&Status>, sys: &SysSnap) {
+    #[allow(clippy::too_many_arguments)]
+    fn system(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, sys: &SysSnap, gpu_awake: Option<bool>) {
         let row_h = 140.0;
         let w4 = (area.width() - 3.0 * GAP) / 4.0;
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * (w4 + GAP), area.top()), vec2(w4, row_h));
@@ -2105,10 +2559,24 @@ impl App {
         let c = cell(2);
         card(p, c);
         card_title(p, c, "Graphics");
+        // Linux: the NVIDIA GPU powers off when idle (no temperature then);
+        // this keeps it on, as Windows does
+        if let Some(awake) = gpu_awake {
+            let sw = Rect::from_min_size(pos2(c.right() - 18.0 - 40.0, c.top() + 13.0), vec2(40.0, 22.0));
+            let label = p.layout_no_wrap("Keep awake".into(), regular(11.5), FAINT);
+            let lr = Rect::from_min_size(pos2(sw.left() - 8.0 - label.size().x, sw.center().y - label.size().y / 2.0), label.size());
+            p.galley(lr.min, label, FAINT);
+            ui.interact(lr.union(sw), Id::new("gpu_awake_tip"), Sense::hover())
+                .on_hover_text("Keeps the GPU powered so its temperature always shows, as on Windows.\nCosts about 11 W at idle and warms the cooler it shares with the CPU.");
+            if switch(ui, sw, Id::new("gpu_awake"), awake, st.is_some()) {
+                self.send(Cmd::GpuAwake(!awake));
+            }
+        }
         if let Some(g) = &sys.gpu {
             big_value(p, c, format!("{:.0}", g.util_pct), "%");
             let watts = g.power_w.map_or(String::new(), |w| format!("  ·  {w:.0} W"));
-            p.text(c.left_top() + vec2(18.0, 92.0), Align2::LEFT_TOP, format!("{:.0} MHz{watts}", g.clock_mhz), regular(12.0), FAINT);
+            let line = if GPU_ZERO_IS_OFF && g.clock_mhz == 0.0 { "Asleep: powered off to save battery".to_string() } else { format!("{:.0} MHz{watts}", g.clock_mhz) };
+            p.text(c.left_top() + vec2(18.0, 92.0), Align2::LEFT_TOP, line, regular(12.0), FAINT);
             let name = g.name.replace("NVIDIA GeForce ", "");
             p.text(c.left_bottom() + vec2(18.0, -16.0), Align2::LEFT_CENTER, name, semibold(12.0), DIM);
         } else {
@@ -2369,7 +2837,8 @@ impl App {
         {
             let yy = now_r.top() + 52.0 + k as f32 * 70.0;
             p.circle_filled(pos2(now_r.left() + 22.0, yy + 7.0), 3.5, col);
-            p.text(pos2(now_r.left() + 32.0, yy), Align2::LEFT_TOP, format!("{name}  {temp}°C"), semibold(13.5), TEXT);
+            let reading = if name == "GPU" && gpu_off(temp) { "off".to_string() } else { format!("{temp}°C") };
+            p.text(pos2(now_r.left() + 32.0, yy), Align2::LEFT_TOP, format!("{name}  {reading}"), semibold(13.5), TEXT);
             p.text(pos2(now_r.right() - 18.0, yy), Align2::RIGHT_TOP, format!("target {fan}%"), semibold(13.5), TEXT);
             bar(p, Rect::from_min_size(pos2(now_r.left() + 18.0, yy + 26.0), vec2(side_w - 36.0, 6.0)), fan as f32 / 100.0, col);
             p.text(pos2(now_r.left() + 18.0, yy + 44.0), Align2::LEFT_CENTER, format!("step {} of {CURVE_POINTS}", step + 1), regular(11.5), FAINT);
@@ -2382,7 +2851,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tools(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, s: &Settings, plans: &[power::Plan], active: Option<power::Guid>, camera: bool, can_write: bool) {
+    fn tools(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, s: &Settings, plans: &[power::Plan], active: Option<power::Guid>, camera: bool, cpu: Option<(u32, u32)>, can_write: bool) {
         let w3 = (area.width() - 2.0 * GAP) / 3.0;
         let row_h = 196.0;
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * (w3 + GAP), area.top()), vec2(w3, row_h));
@@ -2405,61 +2874,101 @@ impl App {
         }
         lines(cam, "Cuts the camera's power in hardware.", "No app can switch it on behind your back.");
         field(p, cam.left_top() + vec2(18.0, 108.0), "POWER", if cam_on { "On" } else { "Off" }, TEXT);
-        field(p, cam.left_top() + vec2(130.0, 108.0), "WINDOWS", if camera { "Camera found" } else { "No camera" }, TEXT);
+        field(p, cam.left_top() + vec2(130.0, 108.0), words::OS_CAPS, if camera { "Camera found" } else { "No camera" }, TEXT);
         let (msg, col) = match (cam_on, camera) {
             (true, true) => ("Camera ready", COOL),
-            (true, false) => ("Power on, but Windows sees no camera", WARM),
+            (true, false) => (words::NO_CAMERA, WARM),
             (false, _) => ("Camera off", FAINT),
         };
         status_line(p, pos2(cam.left() + 18.0, cam.bottom() - 22.0), msg, col);
 
         // ---- windows key
-        card_title(p, key, "Windows key lock");
+        card_title(p, key, words::KEY_LOCK);
         if switch(ui, sw_at(key), Id::new("winlock"), s.win_lock, self.winkey_ok) {
             let on = !s.win_lock;
             winkey::set_locked(on);
             self.send(Cmd::WinLock(on));
         }
-        lines(key, "Blocks the Windows key so a stray press", "can't throw you out of a game.");
+        lines(key, words::KEY_BLOCKS, "can't throw you out of a game.");
         field(p, key.left_top() + vec2(18.0, 108.0), "STATE", if winkey::is_locked() { "Locked" } else { "Unlocked" }, TEXT);
         field(p, key.left_top() + vec2(130.0, 108.0), "WORKS", "While DragonSlayer runs", TEXT);
         let (msg, col) = if !self.winkey_ok {
             ("Unavailable", FAINT)
         } else if winkey::is_locked() {
-            ("Locked  ·  Win+L, Win+D etc. are off too", ACCENT)
+            (words::KEY_LOCKED, ACCENT)
         } else {
             ("Unlocked", FAINT)
         };
         status_line(p, pos2(key.left() + 18.0, key.bottom() - 22.0), msg, col);
 
-        // ---- power plan
-        card_title(p, plan_r, "Power plan");
-        let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
-        if shown.is_empty() {
-            p.text(plan_r.center(), Align2::CENTER_CENTER, if self.mock { "Not shown in demo mode" } else { "Reading plans..." }, regular(12.5), FAINT);
-        } else {
-            let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
-            let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let sel = shown.iter().position(|pl| Some(pl.guid) == active);
-            let seg = Rect::from_min_size(plan_r.left_top() + vec2(18.0, 54.0), vec2(w3 - 36.0, 38.0));
-            if let Some(i) = segmented(ui, seg, Id::new("plan"), &lrefs, sel, true) {
-                self.send(Cmd::Plan(shown[i].guid));
+        // ---- power plan (Linux, where the CPU's power limit can be set: the
+        // profile and that limit, both ordered low to high)
+        if let Some((now_w, max_w)) = cpu {
+            card_title(p, plan_r, "Power");
+            let row = |y: f32| Rect::from_min_size(plan_r.left_top() + vec2(18.0, y), vec2(w3 - 36.0, 32.0));
+            p.text(plan_r.left_top() + vec2(18.0, 44.0), Align2::LEFT_TOP, "PROFILE", semibold(10.5), FAINT);
+            let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
+            if shown.is_empty() {
+                p.text(row(58.0).center(), Align2::CENTER_CENTER, "Reading profiles...", regular(12.5), FAINT);
+            } else {
+                let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
+                let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let sel = shown.iter().position(|pl| Some(pl.guid) == active);
+                if let Some(i) = segmented(ui, row(58.0), Id::new("plan"), &lrefs, sel, true) {
+                    self.send(Cmd::Plan(shown[i].guid));
+                }
             }
-            let name = plans.iter().find(|pl| Some(pl.guid) == active).map_or("Unknown".to_string(), |pl| pl.name.clone());
-            field(p, plan_r.left_top() + vec2(18.0, 108.0), "ACTIVE PLAN", &name, TEXT);
+            p.text(plan_r.left_top() + vec2(18.0, 102.0), Align2::LEFT_TOP, "CPU POWER", semibold(10.5), FAINT);
+            let opts: Vec<u32> = [25, 35].into_iter().filter(|&w| w < max_w).chain([max_w]).collect();
+            // measured on this laptop (GF63 Thin 10UC, i5-10500H) under full load
+            let hint = match (max_w, now_w) {
+                (45, 45) => "≈ 90 °C under full load".to_string(),
+                (45, 35) => "≈ 83 °C under full load".to_string(),
+                (45, 25) => "≈ 76 °C under full load".to_string(),
+                _ if !opts.contains(&now_w) => format!("now {now_w} W"),
+                _ => String::new(),
+            };
+            p.text(pos2(plan_r.right() - 18.0, plan_r.top() + 102.0), Align2::RIGHT_TOP, hint, regular(11.0), FAINT);
+            let labels: Vec<String> = opts.iter().map(|w| format!("{w} W")).collect();
+            let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let sel = opts.iter().position(|&w| w == now_w);
+            if let Some(i) = segmented(ui, row(116.0), Id::new("cpu_watts"), &lrefs, sel, st.is_some()) {
+                let w = opts[i];
+                self.send(Cmd::CpuPower((w < max_w).then(|| w.min(255) as u8)));
+            }
+            p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, "Lower: cooler and quieter under load, a bit slower", regular(11.5), FAINT);
+        } else {
+            card_title(p, plan_r, words::PLAN);
+            let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
+            if shown.is_empty() {
+                p.text(plan_r.center(), Align2::CENTER_CENTER, if self.mock { "Not shown in demo mode" } else { "Reading plans..." }, regular(12.5), FAINT);
+            } else {
+                let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
+                let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                let sel = shown.iter().position(|pl| Some(pl.guid) == active);
+                let seg = Rect::from_min_size(plan_r.left_top() + vec2(18.0, 54.0), vec2(w3 - 36.0, 38.0));
+                if let Some(i) = segmented(ui, seg, Id::new("plan"), &lrefs, sel, true) {
+                    self.send(Cmd::Plan(shown[i].guid));
+                }
+                let name = plans.iter().find(|pl| Some(pl.guid) == active).map_or("Unknown".to_string(), |pl| pl.name.clone());
+                field(p, plan_r.left_top() + vec2(18.0, 108.0), "ACTIVE PLAN", &name, TEXT);
+            }
+            p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, words::PLANS_NOTE, regular(11.5), FAINT);
         }
-        p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, "Windows' own power plans: how hard the CPU may boost", regular(11.5), FAINT);
 
         // ---- scenarios
         card_title(p, scen, "Scenario");
-        p.text(scen.left_top() + vec2(110.0, 18.0), Align2::LEFT_TOP, "one click sets the power plan and the fan together", regular(12.0), FAINT);
+        let scen_note = if cpu.is_some() { "one click sets the power profile, CPU power and fan together" } else { "one click sets the power plan and the fan together" };
+        p.text(scen.left_top() + vec2(110.0, 18.0), Align2::LEFT_TOP, scen_note, regular(12.0), FAINT);
         let tw = (scen.width() - 36.0 - 3.0 * GAP) / 4.0;
         for (i, sc) in Scenario::ALL.into_iter().enumerate() {
             let t = Rect::from_min_size(pos2(scen.left() + 18.0 + i as f32 * (tw + GAP), scen.top() + 50.0), vec2(tw, scen.height() - 68.0));
             let plan = sc.plan(plans);
             let active_now = st.is_some_and(|st| {
                 let fan_ok = if sc.smart() { s.smart } else { !s.smart && st.fan_mode == Ok(sc.fan()) };
-                plan.is_some_and(|pl| Some(pl.guid) == active) && fan_ok && st.cooler_boost == sc.boost()
+                // (Linux: the CPU power limit has to match too)
+                let cpu_ok = cpu.is_none_or(|(now, max)| now == sc.cpu_watts().map_or(max, |w| u32::from(w).min(max)));
+                plan.is_some_and(|pl| Some(pl.guid) == active) && fan_ok && st.cooler_boost == sc.boost() && cpu_ok
             });
             let resp = ui.interact(t, Id::new(("scenario", i)), if can_write { Sense::click() } else { Sense::hover() });
             let hover = can_write && resp.hovered();
@@ -2471,7 +2980,11 @@ impl App {
             p.circle_filled(icon_c, 4.5, col);
             p.text(pos2(t.left() + 44.0, t.top() + 28.0), Align2::LEFT_CENTER, sc.name(), semibold(15.5), TEXT);
             let plan_name = plan.map_or("Balanced".into(), |pl| pl.short());
-            p.text(pos2(t.left() + 18.0, t.top() + 62.0), Align2::LEFT_CENTER, format!("{plan_name} power"), regular(12.5), DIM);
+            let power_line = match cpu {
+                Some((_, max)) => format!("{plan_name} power  ·  {} W CPU", sc.cpu_watts().map_or(max, |w| u32::from(w).min(max))),
+                None => format!("{plan_name} power"),
+            };
+            p.text(pos2(t.left() + 18.0, t.top() + 62.0), Align2::LEFT_CENTER, power_line, regular(12.5), DIM);
             p.text(pos2(t.left() + 18.0, t.top() + 82.0), Align2::LEFT_CENTER, sc.fans_text(), regular(12.5), DIM);
             let blurb = match sc {
                 Scenario::Silent => "Quiet for study and films",
@@ -2511,13 +3024,14 @@ impl App {
         let seg = Rect::from_min_size(heat.left_top() + vec2(18.0, 118.0), vec2(300.0, 38.0));
         let labels: Vec<String> = HEAT_LIMITS.iter().map(|l| format!("{l}°C")).collect();
         let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let sel = HEAT_LIMITS.iter().position(|&l| l == s.heat_limit);
+        // off: no limit lit up (a lit limit looked active); picking one turns it on
+        let sel = HEAT_LIMITS.iter().position(|&l| l == s.heat_limit).filter(|_| s.heat_protect);
         if let Some(i) = segmented(ui, seg, Id::new("heat_limit"), &lrefs, sel, true) {
             self.send(Cmd::HeatLimit(HEAT_LIMITS[i]));
         }
         let hot = st.map(|st| st.cpu_temp_c.max(st.gpu_temp_c));
         let (line, col) = if !s.heat_protect {
-            ("Off".to_string(), FAINT)
+            ("Off  ·  Cooler Boost won't come on by itself: pick a limit".to_string(), FAINT)
         } else if auto_boosted {
             ("Cooling down: Cooler Boost is on".to_string(), WARM)
         } else {
@@ -2574,7 +3088,7 @@ impl App {
         card_title(p, app, "App");
         let colw = (app.width() - 36.0 - 2.0 * 40.0) / 3.0;
         let col_r = |i: f32| Rect::from_min_size(pos2(app.left() + 18.0 + i * (colw + 40.0), app.top() + 56.0), vec2(colw, 48.0));
-        if switch_row(ui, p, col_r(0.0), "autostart2", "Start with Windows", "Starts hidden in the tray at login", self.autostart, !self.mock) {
+        if switch_row(ui, p, col_r(0.0), "autostart2", words::AUTOSTART, "Starts hidden in the tray at login", self.autostart, !self.mock) {
             self.toggle_autostart();
         }
         let tray_ok = self.tray.is_some();
@@ -2584,7 +3098,7 @@ impl App {
         let c2 = col_r(2.0);
         p.text(pos2(c2.left(), c2.center().y - 9.0), Align2::LEFT_CENTER, "Saved settings", semibold(14.0), TEXT);
         let path = Settings::path().map_or("-".into(), |p| p.display().to_string());
-        let path = path.replace(&std::env::var("APPDATA").unwrap_or_default(), "%APPDATA%");
+        let path = words::short_path(path);
         p.text(pos2(c2.left(), c2.center().y + 10.0), Align2::LEFT_CENTER, path, regular(12.0), FAINT);
         p.text(pos2(app.left() + 18.0, app.bottom() - 22.0), Align2::LEFT_CENTER, "Your fan, battery and keyboard choices are re-applied every time DragonSlayer starts.", regular(12.0), FAINT);
     }
@@ -2611,7 +3125,7 @@ impl App {
         }
         let xl = info.left() + items.len() as f32 * iw;
         p.line_segment([pos2(xl, info.top() + 14.0), pos2(xl, info.bottom() - 14.0)], Stroke::new(1.0, BORDER));
-        field(p, pos2(xl + 20.0, info.top() + 13.0), "START WITH WINDOWS", if self.autostart { "On" } else { "Off" }, TEXT);
+        field(p, pos2(xl + 20.0, info.top() + 13.0), words::AUTOSTART_CAPS, if self.autostart { "On" } else { "Off" }, TEXT);
         let sw = Rect::from_min_size(pos2(info.right() - 20.0 - 46.0, info.center().y - 12.0), vec2(46.0, 24.0));
         if switch(ui, sw, Id::new("autostart"), self.autostart, !self.mock) {
             self.toggle_autostart();
@@ -2649,6 +3163,9 @@ enum TrayDo {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Linux: GNOME's overview key comes back (the lock is the app's)
+        #[cfg(target_os = "linux")]
+        winkey::release();
         if !self.mock {
             let (done, wait) = mpsc::channel();
             self.send(Cmd::HandBack(done));
@@ -2707,7 +3224,8 @@ impl eframe::App for App {
             let boost = if st.cooler_boost { "  ·  Cooler Boost" } else { "" };
             // RPM rounded to 100 so the tooltip doesn't churn on tach jitter
             let rpm = thousands((u32::from(st.fan_rpm) + 50) / 100 * 100);
-            let tip = format!("DragonSlayer\nCPU {}°C  ·  GPU {}°C\nFan {fans}  ·  {rpm} RPM{boost}", st.cpu_temp_c, st.gpu_temp_c);
+            let gpu = if gpu_off(st.gpu_temp_c) { "off".to_string() } else { format!("{}°C", st.gpu_temp_c) };
+            let tip = format!("DragonSlayer\nCPU {}°C  ·  GPU {gpu}\nFan {fans}  ·  {rpm} RPM{boost}", st.cpu_temp_c);
             if tip != self.last_tip {
                 let _ = tray.set_tooltip(Some(&tip));
                 menu.boost.set_checked(st.cooler_boost);
@@ -2773,9 +3291,9 @@ impl eframe::App for App {
                 s.auto_boosted,
             )
         };
-        let (plans, active_plan, camera) = {
+        let (plans, active_plan, camera, cpu_power, gpu_awake) = {
             let s = self.shared.lock().unwrap();
-            (s.plans.clone(), s.active_plan, s.camera)
+            (s.plans.clone(), s.active_plan, s.camera, s.cpu_power, s.gpu_awake)
         };
         fit_zoom(root);
 
@@ -2825,8 +3343,8 @@ impl eframe::App for App {
                     Some(st) => self.fans(ui, &p, area, st, &settings, can_write),
                     None => connecting(&p, area, error.as_deref()),
                 },
-                Tab::Tools => self.tools(ui, &p, area, status.as_ref(), &settings, &plans, active_plan, camera, can_write),
-                Tab::System => self.system(&p, area, status.as_ref(), &sys),
+                Tab::Tools => self.tools(ui, &p, area, status.as_ref(), &settings, &plans, active_plan, camera, cpu_power, can_write),
+                Tab::System => self.system(ui, &p, area, status.as_ref(), &sys, gpu_awake),
                 Tab::Automation => self.automation(ui, &p, area, status.as_ref(), &settings, auto_boosted),
             }
             ui.set_opacity(1.0);
@@ -2836,7 +3354,7 @@ impl eframe::App for App {
             let left = if status.is_some() && error.is_some() {
                 Some((format!("Read error: {}", error.unwrap_or_default()), HOT))
             } else if status.is_some() && !can_write {
-                Some(("Read-only mode".to_string(), WARM))
+                Some((read_only_text(), WARM))
             } else if dc {
                 Some(("Dragon Center is running and may undo changes".to_string(), WARM))
             } else {

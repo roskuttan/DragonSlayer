@@ -1,7 +1,8 @@
 //! Command-line front end.
 //!
-//! Default: talks to the real laptop (PawnIO first, MSI's WinIO driver as a
-//! fallback). `--backend pawnio|winio` forces one. `--mock` uses a fake EC.
+//! Default: talks to the real laptop (Windows: PawnIO first, MSI's WinIO
+//! driver as a fallback; Linux: the kernel's ec_sys, directly as root or
+//! through the root helper). `--backend` forces one. `--mock` uses a fake EC.
 
 use std::process::ExitCode;
 
@@ -10,8 +11,17 @@ use dragonslayer::ec::backend::{EcBackend, EcResult, MockEc};
 use dragonslayer::ec::map::{ChargeLimit, FanCurve, FanMode, KbdBacklight, ShiftMode};
 use dragonslayer::ec::open_hardware;
 
+#[cfg(windows)]
+const BACKENDS: &str = "pawnio|winio";
+#[cfg(not(windows))]
+const BACKENDS: &str = "ecsys|helper";
+#[cfg(windows)]
+const PLANS: &str = "list Windows power plans / switch to one";
+#[cfg(not(windows))]
+const PLANS: &str = "list power profiles / switch to one   ";
+
 const USAGE: &str = "\
-usage: dragonslayer-cli [--mock | --backend pawnio|winio] [command]
+usage: dragonslayer-cli [--mock | --backend BACKENDS] [command]
 
 commands:
   status                         show everything (default)
@@ -19,7 +29,7 @@ commands:
   watch [seconds]                report every EC byte that changes (default 120 s)
   stress [n]                     read status n times (default 300), report failures
   sysinfo                        CPU / RAM / GPU / battery health (no EC needed)
-  power [name]                   list Windows power plans / switch to one
+  power [name]                   PLANS
   mode  eco|comfort|sport|turbo  performance profile
   fan   auto|silent|basic|advanced (auto/silent also restore the factory curve)
   curve factory|quiet|cool|max|a,b,c,d,e,f,g   custom fan curve (Advanced mode)
@@ -29,6 +39,23 @@ commands:
   kbd   <0-3>                    keyboard backlight level
 
 Without --mock this talks to your real laptop.";
+
+/// Linux-only commands (the CPU power limit and the GPU need root, like the EC).
+#[cfg(target_os = "linux")]
+const LINUX_COMMANDS: &str = "
+Linux only:
+  cpu-power full|<watts>         sustained CPU power limit (full = the CPU's own)
+  gpu-awake on|off               keep the NVIDIA GPU powered (temperature always shown)";
+#[cfg(not(target_os = "linux"))]
+const LINUX_COMMANDS: &str = "";
+
+fn usage() -> String {
+    let u = USAGE.replace("BACKENDS", BACKENDS).replace("PLANS", PLANS.trim_end());
+    match u.split_once("\n\nWithout --mock") {
+        Some((cmds, rest)) => format!("{cmds}{LINUX_COMMANDS}\n\nWithout --mock{rest}"),
+        None => u,
+    }
+}
 
 fn parse_shift(s: &str) -> Option<ShiftMode> {
     Some(match s {
@@ -65,7 +92,7 @@ fn main() -> ExitCode {
     }
 
     if rest.first().is_some_and(|a| *a == "-h" || *a == "--help") {
-        println!("{USAGE}");
+        println!("{}", usage());
         return ExitCode::SUCCESS;
     }
     if rest.first() == Some(&"sysinfo") {
@@ -168,6 +195,13 @@ fn run<B: EcBackend>(backend: EcResult<B>, rest: &[&str], label: String) -> Exit
             Some(c) => ctl.set_charge_limit(c),
             None => return bad("charge must be a number from 10 to 100"),
         },
+        ["cpu-power", "full"] => ctl.backend().set_cpu_power_limit(None),
+        ["cpu-power", w] => match w.trim_end_matches('w').parse() {
+            Ok(w) => ctl.backend().set_cpu_power_limit(Some(w)),
+            Err(_) => return bad("cpu-power takes full or a number of watts"),
+        },
+        ["gpu-awake", "on"] => ctl.backend().set_gpu_awake(true),
+        ["gpu-awake", "off"] => ctl.backend().set_gpu_awake(false),
         ["kbd", l] => match l.parse().ok().and_then(KbdBacklight::new) {
             Some(k) => ctl.set_kbd_backlight(k),
             None => return bad("kbd must be 0, 1, 2 or 3"),
@@ -182,6 +216,17 @@ fn run<B: EcBackend>(backend: EcResult<B>, rest: &[&str], label: String) -> Exit
         Ok(s) => {
             let writes = if ctl.can_write() { "enabled" } else { "DISABLED (read-only)" };
             println!("{label}\n{s}\nWrites        : {writes}");
+            #[cfg(target_os = "linux")]
+            {
+                use dragonslayer::ec::knobs;
+                let root = std::path::Path::new("/");
+                if let Some((now, max)) = knobs::cpu_power(root) {
+                    println!("CPU power     : {now} W sustained (the CPU's own: {max} W)");
+                }
+                if let Some(on) = knobs::gpu_kept_awake(root) {
+                    println!("NVIDIA GPU    : {}", if on { "kept awake" } else { "may power off when idle" });
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => fail(&e.to_string()),
@@ -197,7 +242,10 @@ fn sysinfo() -> ExitCode {
     println!("Memory    : {:?}", si::memory().map(|(u, t)| format!("{u:.1} / {t:.1} GiB")));
     println!("Power     : {:?}", si::power());
     println!("GPU       : {:?}", si::gpu());
+    #[cfg(windows)]
     println!("Camera    : {}", if si::camera_present() { "Windows sees a camera" } else { "no camera in Windows" });
+    #[cfg(not(windows))]
+    println!("Camera    : {}", if si::camera_present() { "Linux sees a camera" } else { "no camera in Linux" });
     match si::battery() {
         Some(b) => {
             println!("Battery   : {b:?}");
@@ -302,6 +350,6 @@ fn fail(msg: &str) -> ExitCode {
 }
 
 fn bad(msg: &str) -> ExitCode {
-    eprintln!("error: {msg}\n\n{USAGE}");
+    eprintln!("error: {msg}\n\n{}", usage());
     ExitCode::from(2)
 }

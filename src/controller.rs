@@ -114,9 +114,32 @@ impl<B: EcBackend> Controller<B> {
         self.ec
     }
 
+    /// The backend itself, for what isn't an EC register (Linux: the CPU
+    /// power limit and keeping the GPU awake).
+    pub fn backend(&mut self) -> &mut B {
+        &mut self.ec
+    }
+
     /// All 256 EC bytes, for checking the register map against reality.
     pub fn dump(&mut self) -> EcResult<Vec<u8>> {
         self.ec.read_range(0, 256)
+    }
+
+    /// One raw byte (reads have no side effects).
+    pub fn read_byte(&mut self, addr: u8) -> EcResult<u8> {
+        self.ec.read(addr)
+    }
+
+    /// Raw bytes `start..start + len`.
+    pub fn read_bytes(&mut self, start: u8, len: usize) -> EcResult<Vec<u8>> {
+        self.ec.read_range(start, len)
+    }
+
+    /// One byte through every safety check (verified firmware, allowlist,
+    /// known-valid value, read-back). For the Linux root helper, which gets
+    /// raw writes from the app and must not trust them.
+    pub fn write_checked(&mut self, addr: u8, value: u8) -> EcResult<()> {
+        self.guarded_write(addr, value)
     }
 
     pub fn status(&mut self) -> EcResult<Status> {

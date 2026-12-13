@@ -1,7 +1,8 @@
 //! The user's chosen settings, remembered between runs and re-applied when
 //! the app starts (Dragon Center does the same at login).
 //!
-//! Stored as plain `key=value` lines in `%APPDATA%\DragonSlayer\settings.txt`.
+//! Stored as plain `key=value` lines in `%APPDATA%\DragonSlayer\settings.txt`
+//! (Linux: `~/.config/DragonSlayer/settings.txt`).
 //! Hardware settings are only stored once the user actually changed them.
 
 use std::path::{Path, PathBuf};
@@ -48,6 +49,12 @@ pub struct Settings {
     pub boost: Option<bool>,
     pub charge: Option<u8>,
     pub kbd: Option<u8>,
+    /// Linux: the CPU's sustained power limit in watts (None = the CPU's own
+    /// maximum, left alone).
+    pub cpu_watts: Option<u8>,
+    /// Linux: keep the NVIDIA GPU powered so its temperature always shows
+    /// (false = the driver may switch it off when idle).
+    pub gpu_awake: bool,
     // software-only
     pub win_lock: bool,
     /// Smart fan mode: the app sets the speed itself (src/smart.rs). `fan`
@@ -73,6 +80,8 @@ impl Default for Settings {
             boost: None,
             charge: None,
             kbd: None,
+            cpu_watts: None,
+            gpu_awake: false,
             win_lock: false,
             smart: false,
             smart_bias: 0,
@@ -117,6 +126,8 @@ impl Settings {
                 "boost" => s.boost = on_off(v),
                 "charge" => s.charge = v.parse().ok().filter(|p| ChargeLimit::new(*p).is_some()),
                 "kbd" => s.kbd = v.parse().ok().filter(|l| KbdBacklight::new(*l).is_some()),
+                "cpu_watts" => s.cpu_watts = v.parse().ok().filter(|w| (10..=200).contains(w)),
+                "gpu_awake" => s.gpu_awake = on_off(v).unwrap_or(s.gpu_awake),
                 "heat_protect" => s.heat_protect = on_off(v).unwrap_or(s.heat_protect),
                 "heat_limit" => {
                     if let Some(l) = v.parse().ok().filter(|l| HEAT_LIMITS.contains(l)) {
@@ -163,6 +174,13 @@ impl Settings {
         if let Some(k) = self.kbd {
             out.push_str(&format!("kbd={k}\n"));
         }
+        // (Linux only: written only when set, so other files stay as they were)
+        if let Some(w) = self.cpu_watts {
+            out.push_str(&format!("cpu_watts={w}\n"));
+        }
+        if self.gpu_awake {
+            out.push_str("gpu_awake=on\n");
+        }
         out.push_str(&format!("heat_protect={}\n", b(self.heat_protect)));
         out.push_str(&format!("heat_limit={}\n", self.heat_limit));
         out.push_str(&format!("battery_quiet={}\n", b(self.battery_quiet)));
@@ -176,8 +194,19 @@ impl Settings {
         Self::path().map(|p| p.with_file_name("learned.txt"))
     }
 
+    #[cfg(windows)]
     pub fn path() -> Option<PathBuf> {
         Some(Self::path_in(Path::new(&std::env::var_os("APPDATA")?)))
+    }
+
+    /// Linux: `~/.config/DragonSlayer/settings.txt` (`$XDG_CONFIG_HOME`).
+    #[cfg(not(windows))]
+    pub fn path() -> Option<PathBuf> {
+        let base = match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+            Some(b) => b,
+            None => PathBuf::from(std::env::var_os("HOME")?).join(".config"),
+        };
+        Some(Self::path_in(&base))
     }
 
     /// `<base>\DragonSlayer\settings.txt`. The app was called MSI Control
@@ -262,7 +291,7 @@ impl Settings {
 
     /// True if no hardware setting has been chosen yet.
     pub fn no_hardware(&self) -> bool {
-        !self.smart && self.fan.is_none() && self.boost.is_none() && self.charge.is_none() && self.kbd.is_none()
+        !self.smart && self.fan.is_none() && self.boost.is_none() && self.charge.is_none() && self.kbd.is_none() && self.cpu_watts.is_none() && !self.gpu_awake
     }
 
     /// Re-applies every stored hardware setting. Returns (applied, errors).
@@ -287,6 +316,12 @@ impl Settings {
         }
         if let Some(k) = self.kbd.and_then(KbdBacklight::new) {
             run("keyboard light", ctl.set_kbd_backlight(k));
+        }
+        if let Some(w) = self.cpu_watts {
+            run("CPU power limit", ctl.backend().set_cpu_power_limit(Some(u32::from(w))));
+        }
+        if self.gpu_awake {
+            run("keep GPU awake", ctl.backend().set_gpu_awake(true));
         }
         (ok, errs)
     }
@@ -371,6 +406,8 @@ fan=custom
             boost: Some(false),
             charge: Some(80),
             kbd: Some(2),
+            cpu_watts: Some(35),
+            gpu_awake: true,
             win_lock: true,
             smart: true,
             smart_bias: -3,
@@ -388,6 +425,22 @@ fan=custom
     fn bad_values_are_ignored() {
         let s = Settings::parse("fan=turbo\nboost=maybe\ncharge=5\nkbd=9\njunk\n=x\ncharge=60\nheat_limit=70\ncurve=10,20,30,40,50,60,70");
         assert_eq!(s, Settings { charge: Some(60), ..Default::default() });
+    }
+
+    #[test]
+    fn power_settings_are_written_only_when_set() {
+        // a settings file that never chose them looks as it always did
+        let text = Settings::default().to_text();
+        assert!(!text.contains("cpu_watts") && !text.contains("gpu_awake"), "{text}");
+        let s = Settings::parse("cpu_watts=25\ngpu_awake=on\n");
+        assert_eq!((s.cpu_watts, s.gpu_awake), (Some(25), true));
+        assert!(!s.no_hardware(), "they are restored at start");
+        assert_eq!(Settings::parse("cpu_watts=3\n").cpu_watts, None, "nonsense ignored");
+        // the mock EC can't set them: reported, not hidden
+        let mut c = Controller::new(MockEc::gf63_idle()).unwrap();
+        let (n, errs) = s.apply(&mut c);
+        assert_eq!(n, 0);
+        assert_eq!(errs.len(), 2, "{errs:?}");
     }
 
     #[test]

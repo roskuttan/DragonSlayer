@@ -2,7 +2,8 @@
 //! and mode, so fan modes can be compared and Smart mode tuned from what
 //! really happened on this laptop instead of from a simulation.
 //!
-//! One CSV file a day in `%APPDATA%\DragonSlayer\history\`, about 1 MB a
+//! One CSV file a day in `%APPDATA%\DragonSlayer\history\` (Linux:
+//! `~/.config/DragonSlayer/history/`), about 1 MB a
 //! day; the newest `KEEP_DAYS` files are kept. Nothing leaves the PC, and
 //! no program names are written.
 
@@ -47,6 +48,7 @@ pub fn expired(mut names: Vec<String>, keep: usize) -> Vec<String> {
     names.split_off(keep.min(names.len()))
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct SystemTime {
@@ -64,6 +66,22 @@ struct SystemTime {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLocalTime(t: *mut SystemTime);
+}
+
+/// Local ("2026-11-17", "11:05:03").
+#[cfg(target_os = "linux")]
+fn now() -> (String, String) {
+    // SAFETY: time() with a null pointer; localtime_r fills our own struct.
+    let tm = unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm
+    };
+    (
+        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
+    )
 }
 
 /// Local ("2026-11-17", "11:05:03").
@@ -87,7 +105,7 @@ impl Log {
 
     /// Appends one row to today's file (errors are ignored: a full disk
     /// must never stop the fan control). On a new day, old files go.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn append(&mut self, row: &Row) {
         let (day, time) = now();
         let path = self.dir.join(format!("{day}.csv"));
@@ -141,7 +159,7 @@ mod tests {
         assert_eq!(expired(names, 0).len(), 4, "only day files are ever deleted");
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn writes_a_day_file() {
         let dir = std::env::temp_dir().join(format!("ds-history-test-{}", std::process::id()));
