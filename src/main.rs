@@ -45,7 +45,8 @@ Without --mock this talks to your real laptop.";
 const LINUX_COMMANDS: &str = "
 Linux only:
   cpu-power full|<watts>         sustained CPU power limit (full = the CPU's own)
-  gpu-awake on|off               keep the NVIDIA GPU powered (temperature always shown)";
+  gpu-awake on|off               keep the NVIDIA GPU powered (temperature always shown)
+  gpu-clock full|<MHz>           cap the NVIDIA GPU's core clock (its driver allows no power limit)";
 #[cfg(not(target_os = "linux"))]
 const LINUX_COMMANDS: &str = "";
 
@@ -202,6 +203,11 @@ fn run<B: EcBackend>(backend: EcResult<B>, rest: &[&str], label: String) -> Exit
         },
         ["gpu-awake", "on"] => ctl.backend().set_gpu_awake(true),
         ["gpu-awake", "off"] => ctl.backend().set_gpu_awake(false),
+        ["gpu-clock", "full"] => ctl.backend().set_gpu_clock_cap(None),
+        ["gpu-clock", m] => match m.trim_end_matches("mhz").parse() {
+            Ok(m) => ctl.backend().set_gpu_clock_cap(Some(m)),
+            Err(_) => return bad("gpu-clock takes full or a clock in MHz"),
+        },
         ["kbd", l] => match l.parse().ok().and_then(KbdBacklight::new) {
             Some(k) => ctl.set_kbd_backlight(k),
             None => return bad("kbd must be 0, 1, 2 or 3"),

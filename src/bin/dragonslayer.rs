@@ -181,6 +181,8 @@ enum Cmd {
     CpuPower(Option<u8>),
     /// Linux: keep the NVIDIA GPU powered so its temperature always shows.
     GpuAwake(bool),
+    /// Linux: cap on the NVIDIA GPU's core clock in MHz (None = full).
+    GpuClock(Option<u16>),
     /// Quit: restore MSI's curve if Smart was steering, then report back.
     HandBack(mpsc::Sender<()>),
 }
@@ -417,6 +419,12 @@ fn spawn_worker<B: EcBackend + 'static>(
         let mut tick: u32 = 0;
         // keyboard light changed with the Fn keys: remember it like a choice in the app
         let mut kbd_watch = KbdWatch::default();
+        // Linux, GPU clock cap: what is applied in the GPU's current power-on
+        // period (None: nothing yet). The driver may drop a clock lock when
+        // the GPU powers off, so it is applied again after every wake, and
+        // only while the GPU is on (never waking it just for this).
+        let mut gpu_cap_applied: Option<Option<u16>> = None;
+        let mut gpu_capped_before = false;
         loop {
             let mut kbd_ours = false;
             match rx.recv_timeout(Duration::from_secs(1)) {
@@ -568,6 +576,21 @@ fn spawn_worker<B: EcBackend + 'static>(
                 if brain_saved.elapsed() >= Duration::from_secs(120) {
                     save_brain(&brain);
                     brain_saved = Instant::now();
+                }
+            }
+
+            // GPU clock cap (Linux): keep the GPU at the chosen cap while it is on
+            if persist && let Some(on) = gpu_active_now() {
+                if !on {
+                    gpu_cap_applied = None;
+                } else if (settings.gpu_mhz.is_some() || gpu_capped_before) && gpu_cap_applied != Some(settings.gpu_mhz) {
+                    let want = settings.gpu_mhz;
+                    // tried once per power-on period, whatever the result
+                    gpu_cap_applied = Some(want);
+                    match ctl.backend().set_gpu_clock_cap(want.map(u32::from)) {
+                        Ok(()) => gpu_capped_before |= want.is_some(),
+                        Err(e) => auto_msg = Some((format!("GPU clock cap: {e}"), false)),
+                    }
                 }
             }
 
@@ -819,6 +842,12 @@ fn apply<B: EcBackend>(ctl: &mut Controller<B>, cmd: Cmd, settings: &mut Setting
                 settings.cpu_watts = w;
             }
             (w.map_or_else(|| "CPU power: full".to_string(), |w| format!("CPU power limited to {w} W")), res)
+        }
+        // applied by the worker loop while the GPU is on (see gpu_cap_applied)
+        Cmd::GpuClock(m) => {
+            settings.gpu_mhz = m;
+            let later = if real && gpu_active_now() == Some(false) { ": applies when the GPU wakes" } else { "" };
+            (m.map_or_else(|| format!("GPU clock: full{later}"), |m| format!("GPU clock capped at {m} MHz{later}")), Ok(()))
         }
         Cmd::GpuAwake(on) => {
             let res = if real { r(ctl.backend().set_gpu_awake(on)) } else { Ok(()) };
@@ -1077,6 +1106,17 @@ fn cpu_power_now() -> Option<(u32, u32)> {
 #[cfg(target_os = "linux")]
 fn gpu_awake_now() -> Option<bool> {
     dragonslayer::ec::knobs::gpu_kept_awake(std::path::Path::new("/"))
+}
+
+/// Whether the NVIDIA GPU is powered right now (Linux, no root).
+#[cfg(target_os = "linux")]
+fn gpu_active_now() -> Option<bool> {
+    dragonslayer::ec::knobs::gpu_active(std::path::Path::new("/"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gpu_active_now() -> Option<bool> {
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2851,7 +2891,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tools(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, s: &Settings, plans: &[power::Plan], active: Option<power::Guid>, camera: bool, cpu: Option<(u32, u32)>, can_write: bool) {
+    fn tools(&mut self, ui: &mut Ui, p: &Painter, area: Rect, st: Option<&Status>, s: &Settings, plans: &[power::Plan], active: Option<power::Guid>, camera: bool, cpu: Option<(u32, u32)>, gpu_present: bool, gpu_live: Option<&sysinfo::Gpu>, can_write: bool) {
         let w3 = (area.width() - 2.0 * GAP) / 3.0;
         let row_h = 196.0;
         let cell = |i: usize| Rect::from_min_size(pos2(area.left() + i as f32 * (w3 + GAP), area.top()), vec2(w3, row_h));
@@ -2905,38 +2945,61 @@ impl App {
         // profile and that limit, both ordered low to high)
         if let Some((now_w, max_w)) = cpu {
             card_title(p, plan_r, "Power");
-            let row = |y: f32| Rect::from_min_size(plan_r.left_top() + vec2(18.0, y), vec2(w3 - 36.0, 32.0));
-            p.text(plan_r.left_top() + vec2(18.0, 44.0), Align2::LEFT_TOP, "PROFILE", semibold(10.5), FAINT);
+            // rows (label, then its control): three with an NVIDIA GPU
+            // (its clock cap), two without
+            let (y_plan, y_cpu, y_gpu, h) = if gpu_present { (40.0, 88.0, 136.0, 28.0) } else { (44.0, 102.0, 0.0, 32.0) };
+            let label = |y: f32, text: &str| p.text(plan_r.left_top() + vec2(18.0, y), Align2::LEFT_TOP, text, semibold(10.5), FAINT);
+            let hint = |y: f32, text: String| p.text(pos2(plan_r.right() - 18.0, plan_r.top() + y), Align2::RIGHT_TOP, text, regular(11.0), FAINT);
+            let row = |y: f32| Rect::from_min_size(plan_r.left_top() + vec2(18.0, y + 14.0), vec2(w3 - 36.0, h));
+            label(y_plan, "PROFILE");
             let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
             if shown.is_empty() {
-                p.text(row(58.0).center(), Align2::CENTER_CENTER, "Reading profiles...", regular(12.5), FAINT);
+                p.text(row(y_plan).center(), Align2::CENTER_CENTER, "Reading profiles...", regular(12.5), FAINT);
             } else {
                 let labels: Vec<String> = shown.iter().map(|pl| pl.short()).collect();
                 let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
                 let sel = shown.iter().position(|pl| Some(pl.guid) == active);
-                if let Some(i) = segmented(ui, row(58.0), Id::new("plan"), &lrefs, sel, true) {
+                if let Some(i) = segmented(ui, row(y_plan), Id::new("plan"), &lrefs, sel, true) {
                     self.send(Cmd::Plan(shown[i].guid));
                 }
             }
-            p.text(plan_r.left_top() + vec2(18.0, 102.0), Align2::LEFT_TOP, "CPU POWER", semibold(10.5), FAINT);
+            label(y_cpu, "CPU POWER");
             let opts: Vec<u32> = [25, 35].into_iter().filter(|&w| w < max_w).chain([max_w]).collect();
             // measured on this laptop (GF63 Thin 10UC, i5-10500H) under full load
-            let hint = match (max_w, now_w) {
+            let cpu_hint = match (max_w, now_w) {
                 (45, 45) => "≈ 90 °C under full load".to_string(),
                 (45, 35) => "≈ 83 °C under full load".to_string(),
                 (45, 25) => "≈ 76 °C under full load".to_string(),
                 _ if !opts.contains(&now_w) => format!("now {now_w} W"),
                 _ => String::new(),
             };
-            p.text(pos2(plan_r.right() - 18.0, plan_r.top() + 102.0), Align2::RIGHT_TOP, hint, regular(11.0), FAINT);
+            hint(y_cpu, cpu_hint);
             let labels: Vec<String> = opts.iter().map(|w| format!("{w} W")).collect();
             let lrefs: Vec<&str> = labels.iter().map(String::as_str).collect();
             let sel = opts.iter().position(|&w| w == now_w);
-            if let Some(i) = segmented(ui, row(116.0), Id::new("cpu_watts"), &lrefs, sel, st.is_some()) {
+            if let Some(i) = segmented(ui, row(y_cpu), Id::new("cpu_watts"), &lrefs, sel, st.is_some()) {
                 let w = opts[i];
                 self.send(Cmd::CpuPower((w < max_w).then(|| w.min(255) as u8)));
             }
-            p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, "Lower: cooler and quieter under load, a bit slower", regular(11.5), FAINT);
+            if gpu_present {
+                // the NVIDIA driver allows no GPU power limit here: a clock cap
+                // is the one control (measured under ML training on the
+                // RTX 3050 Laptop: full 34 W, 900 MHz 32 W, 600 29 W, 450 26.5 W)
+                label(y_gpu, "GPU CLOCK");
+                let live = match gpu_live {
+                    Some(g) if GPU_ZERO_IS_OFF && g.clock_mhz == 0.0 => "GPU asleep".to_string(),
+                    Some(g) => format!("now {:.0} MHz{}", g.clock_mhz, g.power_w.map_or(String::new(), |w| format!("  ·  {w:.0} W"))),
+                    None => String::new(),
+                };
+                hint(y_gpu, live);
+                const CAPS: [u16; 3] = [450, 600, 900];
+                let sel = s.gpu_mhz.map_or(Some(CAPS.len()), |m| CAPS.iter().position(|&c| c == m));
+                if let Some(i) = segmented(ui, row(y_gpu), Id::new("gpu_mhz"), &["450 MHz", "600 MHz", "900 MHz", "Full"], sel, st.is_some()) {
+                    self.send(Cmd::GpuClock(CAPS.get(i).copied()));
+                }
+            } else {
+                p.text(pos2(plan_r.left() + 18.0, plan_r.bottom() - 22.0), Align2::LEFT_CENTER, "Lower: cooler and quieter under load, a bit slower", regular(11.5), FAINT);
+            }
         } else {
             card_title(p, plan_r, words::PLAN);
             let shown: Vec<&power::Plan> = plans.iter().take(3).collect();
@@ -3343,7 +3406,7 @@ impl eframe::App for App {
                     Some(st) => self.fans(ui, &p, area, st, &settings, can_write),
                     None => connecting(&p, area, error.as_deref()),
                 },
-                Tab::Tools => self.tools(ui, &p, area, status.as_ref(), &settings, &plans, active_plan, camera, cpu_power, can_write),
+                Tab::Tools => self.tools(ui, &p, area, status.as_ref(), &settings, &plans, active_plan, camera, cpu_power, gpu_awake.is_some(), sys.gpu.as_ref(), can_write),
                 Tab::System => self.system(ui, &p, area, status.as_ref(), &sys, gpu_awake),
                 Tab::Automation => self.automation(ui, &p, area, status.as_ref(), &settings, auto_boosted),
             }

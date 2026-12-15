@@ -1,5 +1,5 @@
-//! Linux: the two settings besides the EC that need root, and that the
-//! root helper may change:
+//! Linux: the settings besides the EC that need root, and that the root
+//! helper may change:
 //!
 //! - **CPU power limit**: the CPU's sustained (long-term, PL1) power limit
 //!   through RAPL (`/sys/class/powercap/intel-rapl:0`, and the MMIO copy
@@ -9,13 +9,22 @@
 //! - **Keep the GPU awake**: the NVIDIA GPU's runtime power control
 //!   (`power/control`: `auto` lets the driver switch it off when idle, `on`
 //!   keeps it powered, as Windows does). Only those two values.
+//! - **GPU clock cap**: this laptop's NVIDIA driver refuses a GPU power
+//!   limit (`nvidia-smi -pl`: "not supported in current scope") and a target
+//!   temperature (`-gtt`), but allows locking the core clock (`-lgc`). Under
+//!   load (ML training, RTX 3050 Laptop) that measured: no cap 34 W, 900 MHz
+//!   32 W, 600 MHz 29 W, 450 MHz 26.5 W. Applying it needs root at that
+//!   moment, so the helper keeps a tiny root-only "keeper" process for it
+//!   (`gpu_clock_keeper_main`), started before the helper drops root.
 //!
-//! Reading both needs no root. Every path is under a `root` folder so tests
-//! can use a fake sysfs tree.
+//! Reading the sysfs values needs no root. Every sysfs path is under a
+//! `root` folder so tests can use a fake sysfs tree.
 
 use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const RAPL: [&str; 2] = ["sys/class/powercap/intel-rapl:0", "sys/class/powercap/intel-rapl-mmio:0"];
 const PCI: &str = "sys/bus/pci/devices";
@@ -49,6 +58,11 @@ pub fn nvidia_device(root: &Path) -> Option<PathBuf> {
     devs.into_iter().find(|p| read(&p.join("vendor")).as_deref() == Some("0x10de") && read(&p.join("class")).is_some_and(|c| c.starts_with("0x03")))
 }
 
+/// Whether the NVIDIA GPU is powered right now (None: no NVIDIA GPU).
+pub fn gpu_active(root: &Path) -> Option<bool> {
+    read(&nvidia_device(root)?.join("power/runtime_status")).map(|s| s == "active")
+}
+
 /// Whether the NVIDIA GPU is kept powered (None: no NVIDIA GPU).
 pub fn gpu_kept_awake(root: &Path) -> Option<bool> {
     read(&nvidia_device(root)?.join("power/control")).map(|c| c == "on")
@@ -62,6 +76,23 @@ pub struct Knobs {
     pl1: Vec<File>,
     pl1_max_uw: u64,
     gpu_control: Option<File>,
+    /// the root-only GPU clock keeper (helper only)
+    gpu_keeper: Option<Keeper>,
+}
+
+/// The helper's end of the GPU clock keeper.
+struct Keeper {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        // closing its input ends it
+        self.stdin.take();
+        let _ = self.child.wait();
+    }
 }
 
 fn write_value(f: &File, value: &str) -> std::io::Result<()> {
@@ -113,6 +144,127 @@ impl Knobs {
         let f = self.gpu_control.as_ref().ok_or("there is no NVIDIA GPU to keep awake")?;
         write_value(f, if on { "on" } else { "auto" }).map_err(|e| format!("setting the GPU's power control: {e}"))
     }
+
+    /// Helper only, while still root: starts the GPU clock keeper (this
+    /// same program with `--gpu-clock-keeper`, from its own fixed path), if
+    /// there is an NVIDIA GPU and nvidia-smi.
+    pub fn start_gpu_keeper(&mut self, root: &Path) {
+        if nvidia_device(root).is_none() || !Path::new(NVIDIA_SMI).is_file() {
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else { return };
+        let spawned = Command::new(exe)
+            .arg(KEEPER_ARG)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = spawned else { return };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { return };
+        let mut k = Keeper { child, stdin: Some(stdin), stdout: BufReader::new(stdout) };
+        let mut first = String::new();
+        if k.stdout.read_line(&mut first).is_ok() && first.trim() == "READY" {
+            self.gpu_keeper = Some(k);
+        }
+    }
+
+    /// Caps the NVIDIA GPU's core clock at `mhz`, or None for the driver's
+    /// own clocks, through the root keeper.
+    pub fn set_gpu_clock(&mut self, mhz: Option<u32>) -> Result<(), String> {
+        let k = self.gpu_keeper.as_mut().ok_or("the GPU's clock can't be changed here (no NVIDIA GPU or nvidia-smi)")?;
+        let stdin = k.stdin.as_mut().ok_or("the GPU clock keeper stopped")?;
+        writeln!(stdin, "C {}", mhz.unwrap_or(0)).and_then(|()| stdin.flush()).map_err(|_| "the GPU clock keeper stopped".to_string())?;
+        let mut reply = String::new();
+        match k.stdout.read_line(&mut reply) {
+            Ok(n) if n > 0 => {}
+            _ => return Err("the GPU clock keeper stopped".into()),
+        }
+        let reply = reply.trim();
+        if reply == "OK" { Ok(()) } else { Err(reply.strip_prefix("ERR ").unwrap_or(reply).to_string()) }
+    }
+}
+
+// --------------------------------------------------------- GPU clock cap
+
+/// Fixed path, never PATH: this runs as root.
+const NVIDIA_SMI: &str = "/usr/bin/nvidia-smi";
+/// The helper's argument that makes it the GPU clock keeper.
+pub const KEEPER_ARG: &str = "--gpu-clock-keeper";
+/// Lowest cap accepted: below this the GPU is of no use for anything.
+pub const GPU_MIN_CAP_MHZ: u32 = 300;
+
+/// Runs nvidia-smi. It exits with 0 even when it refuses ("not supported",
+/// or no rights), so its words are checked too.
+fn smi(args: &[&str]) -> Result<String, String> {
+    let out = Command::new(NVIDIA_SMI).args(args).env_clear().output().map_err(|e| format!("running nvidia-smi: {e}"))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let refused = ["not supported", "Insufficient", "Unable", "rror", "No devices"].iter().any(|w| text.contains(w));
+    if out.status.success() && !refused {
+        Ok(text)
+    } else {
+        Err(text.lines().find(|l| !l.trim().is_empty()).unwrap_or("nvidia-smi failed").trim().to_string())
+    }
+}
+
+/// The checks and nvidia-smi arguments for a cap: `-lgc <lowest>,<mhz>`, or
+/// `-rgc` for None. `max` is the GPU's highest clock, `lowest` its lowest.
+pub fn gpu_clock_args(mhz: Option<u32>, max: u32, lowest: u32) -> Result<Vec<String>, String> {
+    let base = ["-i".to_string(), "0".to_string()];
+    match mhz {
+        None => Ok(base.into_iter().chain(["-rgc".to_string()]).collect()),
+        Some(m) if (GPU_MIN_CAP_MHZ..=max).contains(&m) => Ok(base.into_iter().chain(["-lgc".to_string(), format!("{},{m}", lowest.min(m))]).collect()),
+        Some(m) => Err(format!("{m} MHz is outside {GPU_MIN_CAP_MHZ}..{max} MHz")),
+    }
+}
+
+/// Caps (or frees, with None) the NVIDIA GPU's core clock. Needs root.
+pub fn apply_gpu_clock(mhz: Option<u32>) -> Result<(), String> {
+    let num = |args: &[&str]| -> Option<Vec<u32>> { smi(args).ok().map(|t| t.lines().filter_map(|l| l.trim().parse().ok()).collect()) };
+    let (max, lowest) = if mhz.is_some() {
+        let max = num(&["-i", "0", "--query-gpu=clocks.max.graphics", "--format=csv,noheader,nounits"]).and_then(|v| v.first().copied()).unwrap_or(3000);
+        let lowest = num(&["-i", "0", "--query-supported-clocks=graphics", "--format=csv,noheader,nounits"]).and_then(|v| v.into_iter().min()).unwrap_or(210);
+        (max, lowest)
+    } else {
+        (0, 0)
+    };
+    let args = gpu_clock_args(mhz, max, lowest)?;
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let text = smi(&refs)?;
+    if mhz.is_some() && !text.contains("GPU clocks set to") {
+        return Err(text.lines().next().unwrap_or("nvidia-smi didn't confirm the cap").trim().to_string());
+    }
+    Ok(())
+}
+
+/// The keeper (`dragonslayer-ec-helper --gpu-clock-keeper`): stays root
+/// after the helper drops it, and does one thing: `C <mhz>` caps the GPU's
+/// core clock (`C 0` frees it). Ends when the helper closes its input.
+pub fn gpu_clock_keeper_main() -> std::process::ExitCode {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    // SAFETY: plain query.
+    if unsafe { libc::geteuid() } != 0 {
+        let _ = writeln!(out, "FAIL needs root");
+        return std::process::ExitCode::FAILURE;
+    }
+    let _ = writeln!(out, "READY");
+    let _ = out.flush();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+        let reply = match parts.as_slice() {
+            ["C", n] => match n.parse::<u32>() {
+                Ok(n) => apply_gpu_clock((n > 0).then_some(n)).map_or_else(|e| format!("ERR {}", e.replace('\n', " ")), |()| "OK".to_string()),
+                Err(_) => "ERR bad clock".to_string(),
+            },
+            _ => "ERR unknown request".to_string(),
+        };
+        if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+            break;
+        }
+    }
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -169,6 +321,18 @@ pub mod tests {
         k.set_gpu_awake(false).unwrap();
         assert_eq!(gpu_kept_awake(&root), Some(false));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn gpu_clock_caps_are_checked() {
+        // this laptop: 405..2100 MHz supported
+        assert_eq!(gpu_clock_args(Some(600), 2100, 405).unwrap(), ["-i", "0", "-lgc", "405,600"]);
+        assert_eq!(gpu_clock_args(None, 0, 0).unwrap(), ["-i", "0", "-rgc"]);
+        assert_eq!(gpu_clock_args(Some(350), 2100, 405).unwrap()[3], "350,350", "the floor never above the cap");
+        assert!(gpu_clock_args(Some(GPU_MIN_CAP_MHZ - 1), 2100, 405).is_err(), "too low");
+        assert!(gpu_clock_args(Some(99_999), 2100, 405).is_err(), "nvidia-smi itself would accept this");
+        // no keeper (not the helper, or no NVIDIA GPU): refused, not faked
+        assert!(Knobs::default().set_gpu_clock(Some(600)).is_err());
     }
 
     #[test]

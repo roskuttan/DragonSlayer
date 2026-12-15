@@ -278,6 +278,11 @@ impl EcBackend for EcSysEc {
         k.set_gpu_awake(on).map_err(EcError::Io)
     }
 
+    /// (Already root here: no keeper needed.)
+    fn set_gpu_clock_cap(&mut self, mhz: Option<u32>) -> EcResult<()> {
+        super::knobs::apply_gpu_clock(mhz).map_err(EcError::Io)
+    }
+
     /// One read for the whole range (the kernel still talks to the EC byte
     /// by byte, but this saves a system call per byte).
     fn read_range(&mut self, start: u8, len: usize) -> EcResult<Vec<u8>> {

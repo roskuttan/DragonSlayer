@@ -15,6 +15,7 @@
 //!                       W <addr> <value>            -> OK
 //!                       P <watts, decimal; 0 = max> -> OK   (CPU power limit)
 //!                       G <0|1>                     -> OK   (keep the GPU awake)
+//!                       C <MHz, decimal; 0 = free>  -> OK   (GPU clock cap)
 //! any request:          -> ERR <kind> <details>
 //! ```
 //!
@@ -101,6 +102,10 @@ fn answer<B: EcBackend>(ctl: &mut Controller<B>, knobs: &mut Knobs, line: &str) 
             Err(_) => Err(EcError::Io("bad power limit".into())),
         },
         ["G", on @ ("0" | "1")] => knobs.set_gpu_awake(*on == "1").map(|()| "OK".to_string()).map_err(EcError::Io),
+        ["C", mhz] => match mhz.parse::<u32>() {
+            Ok(m) => knobs.set_gpu_clock((m > 0).then_some(m)).map(|()| "OK".to_string()).map_err(EcError::Io),
+            Err(_) => Err(EcError::Io("bad clock".into())),
+        },
         _ => Err(EcError::Io("unknown request".into())),
     };
     result.unwrap_or_else(|e| encode_err(&e))
@@ -165,6 +170,9 @@ fn drop_root() -> Result<(), String> {
 /// The helper program's whole job (`src/bin/dragonslayer-ec-helper.rs`).
 /// `--mock` serves a fake EC instead (no root needed; for tests and demos).
 pub fn helper_main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(super::knobs::KEEPER_ARG) {
+        return super::knobs::gpu_clock_keeper_main();
+    }
     let mock = std::env::args().skip(1).any(|a| a == "--mock");
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -192,6 +200,8 @@ pub fn helper_main() -> std::process::ExitCode {
     let route = ec.route().tag();
     // the CPU power limit and GPU power files: opened now, while root
     let mut knobs = Knobs::open(std::path::Path::new("/"));
+    // the GPU clock cap needs root when applied: a root-only keeper does it
+    knobs.start_gpu_keeper(std::path::Path::new("/"));
     if let Err(e) = drop_root() {
         return fail(&mut out, &format!("could not drop root rights: {e}"));
     }
@@ -359,6 +369,10 @@ impl EcBackend for HelperEc {
 
     fn set_gpu_awake(&mut self, on: bool) -> EcResult<()> {
         self.request(&format!("G {}", u8::from(on))).map(|_| ())
+    }
+
+    fn set_gpu_clock_cap(&mut self, mhz: Option<u32>) -> EcResult<()> {
+        self.request(&format!("C {}", mhz.unwrap_or(0))).map(|_| ())
     }
 
     fn read_range(&mut self, start: u8, len: usize) -> EcResult<Vec<u8>> {
