@@ -55,6 +55,9 @@ pub struct Settings {
     /// Linux: keep the NVIDIA GPU powered so its temperature always shows
     /// (false = the driver may switch it off when idle).
     pub gpu_awake: bool,
+    /// Linux: cap on the NVIDIA GPU's core clock in MHz (None = the
+    /// driver's own). Applied by the app whenever the GPU is awake.
+    pub gpu_mhz: Option<u16>,
     // software-only
     pub win_lock: bool,
     /// Smart fan mode: the app sets the speed itself (src/smart.rs). `fan`
@@ -82,6 +85,7 @@ impl Default for Settings {
             kbd: None,
             cpu_watts: None,
             gpu_awake: false,
+            gpu_mhz: None,
             win_lock: false,
             smart: false,
             smart_bias: 0,
@@ -128,6 +132,7 @@ impl Settings {
                 "kbd" => s.kbd = v.parse().ok().filter(|l| KbdBacklight::new(*l).is_some()),
                 "cpu_watts" => s.cpu_watts = v.parse().ok().filter(|w| (10..=200).contains(w)),
                 "gpu_awake" => s.gpu_awake = on_off(v).unwrap_or(s.gpu_awake),
+                "gpu_mhz" => s.gpu_mhz = v.parse().ok().filter(|m| (300..=3000).contains(m)),
                 "heat_protect" => s.heat_protect = on_off(v).unwrap_or(s.heat_protect),
                 "heat_limit" => {
                     if let Some(l) = v.parse().ok().filter(|l| HEAT_LIMITS.contains(l)) {
@@ -180,6 +185,9 @@ impl Settings {
         }
         if self.gpu_awake {
             out.push_str("gpu_awake=on\n");
+        }
+        if let Some(m) = self.gpu_mhz {
+            out.push_str(&format!("gpu_mhz={m}\n"));
         }
         out.push_str(&format!("heat_protect={}\n", b(self.heat_protect)));
         out.push_str(&format!("heat_limit={}\n", self.heat_limit));
@@ -291,7 +299,7 @@ impl Settings {
 
     /// True if no hardware setting has been chosen yet.
     pub fn no_hardware(&self) -> bool {
-        !self.smart && self.fan.is_none() && self.boost.is_none() && self.charge.is_none() && self.kbd.is_none() && self.cpu_watts.is_none() && !self.gpu_awake
+        !self.smart && self.fan.is_none() && self.boost.is_none() && self.charge.is_none() && self.kbd.is_none() && self.cpu_watts.is_none() && !self.gpu_awake && self.gpu_mhz.is_none()
     }
 
     /// Re-applies every stored hardware setting. Returns (applied, errors).
@@ -408,6 +416,7 @@ fan=custom
             kbd: Some(2),
             cpu_watts: Some(35),
             gpu_awake: true,
+            gpu_mhz: Some(600),
             win_lock: true,
             smart: true,
             smart_bias: -3,
@@ -431,7 +440,9 @@ fan=custom
     fn power_settings_are_written_only_when_set() {
         // a settings file that never chose them looks as it always did
         let text = Settings::default().to_text();
-        assert!(!text.contains("cpu_watts") && !text.contains("gpu_awake"), "{text}");
+        assert!(!text.contains("cpu_watts") && !text.contains("gpu_awake") && !text.contains("gpu_mhz"), "{text}");
+        assert_eq!(Settings::parse("gpu_mhz=450\n").gpu_mhz, Some(450));
+        assert_eq!(Settings::parse("gpu_mhz=99\n").gpu_mhz, None, "nonsense ignored");
         let s = Settings::parse("cpu_watts=25\ngpu_awake=on\n");
         assert_eq!((s.cpu_watts, s.gpu_awake), (Some(25), true));
         assert!(!s.no_hardware(), "they are restored at start");

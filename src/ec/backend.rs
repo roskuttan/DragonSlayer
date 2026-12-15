@@ -68,6 +68,12 @@ pub trait EcBackend {
         Err(EcError::Io("keeping the GPU awake isn't supported here".into()))
     }
 
+    /// Linux: cap the NVIDIA GPU's core clock in MHz (None = the driver's
+    /// own clocks). Its driver allows no power limit on this laptop.
+    fn set_gpu_clock_cap(&mut self, _mhz: Option<u32>) -> EcResult<()> {
+        Err(EcError::Io("a GPU clock cap isn't supported here".into()))
+    }
+
     fn read_range(&mut self, start: u8, len: usize) -> EcResult<Vec<u8>> {
         (0..len)
             .map(|i| {

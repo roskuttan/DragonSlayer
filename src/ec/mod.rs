@@ -85,6 +85,12 @@ mod linux_auto {
                 Self::Helper(e) => e.set_gpu_awake(on),
             }
         }
+        fn set_gpu_clock_cap(&mut self, mhz: Option<u32>) -> EcResult<()> {
+            match self {
+                Self::EcSys(e) => e.set_gpu_clock_cap(mhz),
+                Self::Helper(e) => e.set_gpu_clock_cap(mhz),
+            }
+        }
     }
 
     /// `which`: "ecsys" (direct, needs root), "helper" (through the root
