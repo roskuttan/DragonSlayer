@@ -2,13 +2,14 @@
 //!
 //! Default: talks to the real laptop (Windows: PawnIO first, MSI's WinIO
 //! driver as a fallback; Linux: the kernel's ec_sys, directly as root or
-//! through the root helper). `--backend` forces one. `--mock` uses a fake EC.
+//! through the root helper). `--backend` forces one. `--mock` uses a fake EC
+//! (`--mock-8rd`: a GF63 8RD's).
 
 use std::process::ExitCode;
 
 use dragonslayer::controller::Controller;
 use dragonslayer::ec::backend::{EcBackend, EcResult, MockEc};
-use dragonslayer::ec::map::{ChargeLimit, FanCurve, FanMode, KbdBacklight, ShiftMode};
+use dragonslayer::ec::map::{ChargeLimit, FanCurve, FanMode, KbdBacklight, ShiftMode, GF63_THIN_10UC};
 use dragonslayer::ec::open_hardware;
 
 #[cfg(windows)]
@@ -80,13 +81,14 @@ fn parse_fan(s: &str) -> Option<FanMode> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).map(|a| a.to_lowercase()).collect();
-    let mock = args.iter().any(|a| a == "--mock");
+    let mock_8rd = args.iter().any(|a| a == "--mock-8rd");
+    let mock = mock_8rd || args.iter().any(|a| a == "--mock");
     let mut backend = "auto".to_string();
     let mut rest: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--mock" => {}
+            "--mock" | "--mock-8rd" => {}
             "--backend" => backend = it.next().cloned().unwrap_or_default(),
             other => rest.push(other),
         }
@@ -118,7 +120,8 @@ fn main() -> ExitCode {
     }
 
     if mock {
-        run(Ok(MockEc::gf63_idle()), &rest, "[MOCK EC - not your real laptop]".into())
+        let ec = if mock_8rd { MockEc::gf63_8rd() } else { MockEc::gf63_idle() };
+        run(Ok(ec), &rest, "[MOCK EC - not your real laptop]".into())
     } else {
         match open_hardware(&backend) {
             Ok(hw) => {
@@ -177,15 +180,23 @@ fn run<B: EcBackend>(backend: EcResult<B>, rest: &[&str], label: String) -> Exit
         },
         ["curve", spec] => {
             let c = match *spec {
-                "factory" => Some(FanCurve::FACTORY),
+                "factory" => ctl.model().map(|m| m.factory).or(Some(GF63_THIN_10UC.factory)),
                 "quiet" => Some(FanCurve::QUIET),
                 "cool" => Some(FanCurve::COOL),
                 "max" => Some(FanCurve::MAX),
                 s => FanCurve::parse(s),
             };
             match c {
-                Some(c) => ctl.set_fan_profile(FanMode::Advanced, Some(c)),
-                None => return bad("curve must be factory|quiet|cool|max or 7 rising numbers 20-100, e.g. 38,43,48,54,60,70,85 (last two at least 70,85)"),
+                Some(c) if ctl.model().is_none_or(|m| m.allows(c)) => ctl.set_fan_profile(FanMode::Advanced, Some(c)),
+                _ => {
+                    let m = ctl.model().unwrap_or(&GF63_THIN_10UC);
+                    return bad(&format!(
+                        "curve must be factory|quiet|cool|max or 7 rising numbers 20-100, e.g. {} (last two at least {},{})",
+                        m.factory.to_text(),
+                        m.floor(5),
+                        m.floor(6)
+                    ));
+                }
             }
         }
         ["webcam", "on"] => ctl.set_webcam(true),

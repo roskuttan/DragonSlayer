@@ -31,10 +31,9 @@
 
 #define EC_SIZE 256
 
-/* ASCII firmware version (as msi-ec reads it) and the verified families */
+/* ASCII firmware version (as msi-ec reads it) */
 #define FW_ADDR 0xA0
 #define FW_LEN 12
-static const char *const fw_families[] = { "16R5EMS1.1" };
 
 /* the registers DragonSlayer may write (src/ec/map.rs) */
 #define COOLER_BOOST 0x98 /* bit 7 only */
@@ -46,10 +45,22 @@ static const char *const fw_families[] = { "16R5EMS1.1" };
 #define GPU_CURVE 0x8A
 #define CURVE_POINTS 7
 
-/* lowest speed (%) per curve point: the two hottest never below MSI's own */
-static const u8 curve_floor[CURVE_POINTS] = { 20, 20, 20, 20, 20, 70, 85 };
+/*
+ * The verified firmware families (MODELS in src/ec/map.rs), with the lowest
+ * speed (%) per curve point: the two hottest never below MSI's own.
+ */
+struct model {
+	const char *fw;
+	u8 curve_floor[CURVE_POINTS];
+};
 
-static bool writes_ok;
+static const struct model models[] = {
+	{ "16R5EMS1.1", { 20, 20, 20, 20, 20, 70, 85 } }, /* GF63 Thin 10UC */
+	{ "16R1EMS1.1", { 20, 20, 20, 20, 20, 55, 62 } }, /* GF63 8RC / 8RD */
+};
+
+/* this laptop's; NULL: not verified, no writes */
+static const struct model *model;
 static char firmware[FW_LEN + 1];
 /* one write (check + write) at a time */
 static DEFINE_MUTEX(write_lock);
@@ -75,7 +86,7 @@ static int check_write(unsigned int addr, u8 *val)
 	int ret;
 
 	if (i >= 0)
-		return (*val >= curve_floor[i] && *val <= 100) ? 0 : -EINVAL;
+		return (*val >= model->curve_floor[i] && *val <= 100) ? 0 : -EINVAL;
 
 	switch (addr) {
 	case FAN_MODE: /* Auto, Silent, Basic, Advanced */
@@ -127,7 +138,7 @@ static ssize_t ds_write(struct file *file, const char __user *buf, size_t count,
 	size_t i;
 	int ret = 0;
 
-	if (!writes_ok)
+	if (!model)
 		return -EPERM;
 	if (pos < 0 || pos >= EC_SIZE || count > EC_SIZE - pos)
 		return -EINVAL;
@@ -192,15 +203,15 @@ static int __init ds_init(void)
 		firmware[i] = (b >= 0x20 && b < 0x7F) ? b : '\0';
 	}
 	firmware[FW_LEN] = '\0';
-	for (i = 0; i < ARRAY_SIZE(fw_families); i++)
-		if (!strncmp(firmware, fw_families[i], strlen(fw_families[i])))
-			writes_ok = true;
+	for (i = 0; i < ARRAY_SIZE(models); i++)
+		if (!strncmp(firmware, models[i].fw, strlen(models[i].fw)))
+			model = &models[i];
 
 	ret = misc_register(&ds_dev);
 	if (ret)
 		return ret;
 	pr_info("dragonslayer_ec: EC firmware '%s': %s\n", firmware,
-		writes_ok ? "verified, DragonSlayer's settings writable" : "not verified, read-only");
+		model ? "verified, DragonSlayer's settings writable" : "not verified, read-only");
 	return 0;
 }
 

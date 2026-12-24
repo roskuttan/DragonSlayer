@@ -4,7 +4,7 @@
 //! EC once a second and applies commands sent from the window. Everything
 //! you see is custom-painted: gauges, chart, segmented controls, switch.
 //!
-//! `dragonslayer --mock` runs against a fake EC.
+//! `dragonslayer --mock` runs against a fake EC (`--mock-8rd`: a GF63 8RD's).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -22,7 +22,7 @@ use dragonslayer::automation::{Action, Automation, KbdWatch};
 use dragonslayer::autostart;
 use dragonslayer::controller::{Controller, Status};
 use dragonslayer::ec::backend::{EcBackend, EcError, EcResult, MockEc};
-use dragonslayer::ec::map::{ChargeLimit, FanCurve, FanMode, KbdBacklight, CURVE_POINTS};
+use dragonslayer::ec::map::{ChargeLimit, FanCurve, FanMode, KbdBacklight, Model, CURVE_POINTS, GF63_THIN_10UC};
 use dragonslayer::ec::open_hardware;
 use dragonslayer::power::{self, Level};
 use dragonslayer::settings::{HEAT_LIMITS, Refresh, Settings};
@@ -1193,7 +1193,7 @@ fn linux_options(mut options: eframe::NativeOptions) -> eframe::NativeOptions {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mock = args.iter().any(|a| a == "--mock");
+    let mock = args.iter().any(|a| a == "--mock" || a == "--mock-8rd");
     // Started by the logon task: restore settings quietly, stay minimized.
     let startup = args.iter().any(|a| a == "--startup");
     if !mock && !launch_or_continue(&args) {
@@ -1529,7 +1529,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let ctx = cc.egui_ctx.clone();
         if mock {
-            spawn_worker(|| Ok((MockEc::gf63_idle(), "Demo")), shared.clone(), rx, ctx, false);
+            let ec = if std::env::args().any(|a| a == "--mock-8rd") { MockEc::gf63_8rd() } else { MockEc::gf63_idle() };
+            spawn_worker(move || Ok((ec.clone(), "Demo")), shared.clone(), rx, ctx, false);
         } else {
             let open = || {
                 open_hardware("auto").map(|h| {
@@ -2229,7 +2230,7 @@ fn logo_texture(ctx: &egui::Context) -> egui::TextureId {
 }
 
 /// Custom title bar with the tabs. Returns its rect.
-fn title_bar(ui: &mut Ui, full: Rect, mock: bool, tab: &mut Tab) -> Rect {
+fn title_bar(ui: &mut Ui, full: Rect, mock: bool, model: &str, tab: &mut Tab) -> Rect {
     let tb = Rect::from_min_size(full.min + vec2(PAD, 8.0), vec2(full.width() - 2.0 * PAD, 40.0));
     let os_maxed = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
     let maxed = os_maxed || win::is_maximised();
@@ -2255,7 +2256,7 @@ fn title_bar(ui: &mut Ui, full: Rect, mock: bool, tab: &mut Tab) -> Rect {
     p.rect_filled(logo.expand(2.0), 10.0, ACCENT.gamma_multiply(0.14));
     p.image(logo_texture(ui.ctx()), logo, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     p.text(pos2(logo.right() + 12.0, tb.center().y - 9.0), Align2::LEFT_CENTER, "DragonSlayer", bold(16.0), TEXT);
-    p.text(pos2(logo.right() + 12.0, tb.center().y + 10.0), Align2::LEFT_CENTER, "GF63 Thin 10UC", regular(11.5), FAINT);
+    p.text(pos2(logo.right() + 12.0, tb.center().y + 10.0), Align2::LEFT_CENTER, model, regular(11.5), FAINT);
 
     // tabs, centred, with a sliding underline
     let tabs = [(Tab::Dashboard, "Dashboard"), (Tab::Fans, "Fan"), (Tab::Tools, "Tools"), (Tab::System, "System"), (Tab::Automation, "Automation")];
@@ -2737,10 +2738,12 @@ impl App {
         // ---- editor
         card_title(p, ed, "Fan curve");
         p.text(ed.left_top() + vec2(18.0, 38.0), Align2::LEFT_TOP, "Drag the bars  ·  CPU + GPU  ·  grey line = lowest allowed", regular(12.0), FAINT);
-        let saved = s.curve.unwrap_or(FanCurve::FACTORY).speeds();
+        // read-only on an unsupported laptop: shown as on the 10UC
+        let model = Model::of(&st.firmware).unwrap_or(&GF63_THIN_10UC);
+        let saved = s.curve.unwrap_or(model.factory).speeds();
         let mut draft = self.draft.unwrap_or(saved);
 
-        let presets = [("Quiet", FanCurve::QUIET), ("Factory", FanCurve::FACTORY), ("Cool", FanCurve::COOL), ("Max", FanCurve::MAX)];
+        let presets = [("Quiet", FanCurve::QUIET), ("Factory", model.factory), ("Cool", FanCurve::COOL), ("Max", FanCurve::MAX)];
         let psel = presets.iter().position(|(_, c)| c.speeds() == draft);
         let pr = Rect::from_min_size(pos2(ed.right() - 18.0 - 300.0, ed.top() + 14.0), vec2(300.0, 34.0));
         let names: Vec<&str> = presets.iter().map(|(n, _)| *n).collect();
@@ -2787,7 +2790,7 @@ impl App {
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 let v = ((plot.bottom() - pos.y) / plot.height() * 100.0).round().clamp(0.0, 100.0) as u8;
-                edited = Some((i, v.max(FanCurve::floor(i))));
+                edited = Some((i, v.max(model.floor(i))));
             }
             let v = draft[i] as f32;
             let shown = ui.ctx().animate_value_with_time(Id::new(("curve_v", i)), v, 0.12);
@@ -2798,7 +2801,7 @@ impl App {
             p.rect_filled(Rect::from_min_size(bar_r.min, vec2(bw, 4.0)), 2.0, col);
             if i >= CURVE_POINTS - 2 {
                 // the floor these points can't go below
-                let fy = y(FanCurve::floor(i) as f32);
+                let fy = y(model.floor(i) as f32);
                 p.line_segment([pos2(cx - bw / 2.0 - 4.0, fy), pos2(cx + bw / 2.0 + 4.0, fy)], Stroke::new(1.5, FAINT));
             }
             let hover = resp.hovered() || resp.dragged();
@@ -2843,7 +2846,7 @@ impl App {
         }
         let needs_apply = !(custom_on && st.cpu_curve == draft && st.gpu_curve == draft);
         if button(ui, apply_r, "curve_apply", "Apply", true, can_write && needs_apply) {
-            match FanCurve::new(draft) {
+            match model.curve(draft) {
                 Some(c) => self.send(Cmd::Curve(c)),
                 None => self.shared.lock().unwrap().message = Some(("That curve breaks the safety rules".into(), false, Instant::now())),
             }
@@ -2965,11 +2968,13 @@ impl App {
             }
             label(y_cpu, "CPU POWER");
             let opts: Vec<u32> = [25, 35].into_iter().filter(|&w| w < max_w).chain([max_w]).collect();
-            // measured on this laptop (GF63 Thin 10UC, i5-10500H) under full load
+            // measured on a GF63 Thin 10UC (i5-10500H) under full load: not
+            // shown on other models, even with the same 45 W limit
+            let measured = st.is_some_and(|s| Model::of(&s.firmware) == Some(&GF63_THIN_10UC));
             let cpu_hint = match (max_w, now_w) {
-                (45, 45) => "≈ 90 °C under full load".to_string(),
-                (45, 35) => "≈ 83 °C under full load".to_string(),
-                (45, 25) => "≈ 76 °C under full load".to_string(),
+                (45, 45) if measured => "≈ 90 °C under full load".to_string(),
+                (45, 35) if measured => "≈ 83 °C under full load".to_string(),
+                (45, 25) if measured => "≈ 76 °C under full load".to_string(),
                 _ if !opts.contains(&now_w) => format!("now {now_w} W"),
                 _ => String::new(),
             };
@@ -3373,7 +3378,8 @@ impl eframe::App for App {
             vgradient(&p, Rect::from_min_size(full.min, vec2(full.width(), 230.0 + 60.0 * heat_now)), ACCENT.gamma_multiply(glow), Color32::TRANSPARENT);
 
             let mut tab = self.tab;
-            let tb = title_bar(ui, full, self.mock, &mut tab);
+            let model = status.as_ref().map(|s| Model::of(&s.firmware).map_or("Unsupported laptop", |m| m.name));
+            let tb = title_bar(ui, full, self.mock, model.unwrap_or_default(), &mut tab);
             if tab != self.tab {
                 self.tab_since = now;
             }

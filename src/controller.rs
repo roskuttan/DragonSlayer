@@ -3,13 +3,14 @@
 //! Every write goes through `guarded_write`, which enforces:
 //!   1. the EC firmware is a verified model (else: no writes at all),
 //!   2. the address is on the `WRITABLE` allowlist,
-//!   3. the value is a known-valid value for that address,
+//!   3. the value is a known-valid value for that address (for the fan
+//!      curve's two hottest points: never below that model's factory speed),
 //!   4. the value reads back correctly after writing.
 
 use std::fmt;
 
 use crate::ec::backend::{EcBackend, EcError, EcResult};
-use crate::ec::map::{self, ChargeLimit, FanCurve, FanMode, KbdBacklight, ShiftMode};
+use crate::ec::map::{self, ChargeLimit, FanCurve, FanMode, KbdBacklight, Model, ShiftMode};
 
 /// A snapshot of everything we can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +79,8 @@ impl fmt::Display for Status {
 pub struct Controller<B: EcBackend> {
     ec: B,
     firmware: String,
-    verified: bool,
+    /// None: not a supported laptop, so read-only.
+    model: Option<&'static Model>,
 }
 
 impl<B: EcBackend> Controller<B> {
@@ -93,8 +95,8 @@ impl<B: EcBackend> Controller<B> {
             .collect::<String>()
             .trim()
             .to_string();
-        let verified = map::firmware_supported(&firmware);
-        Ok(Self { ec, firmware, verified })
+        let model = Model::of(&firmware);
+        Ok(Self { ec, firmware, model })
     }
 
     pub fn firmware(&self) -> &str {
@@ -102,12 +104,17 @@ impl<B: EcBackend> Controller<B> {
     }
 
     pub fn is_verified(&self) -> bool {
-        self.verified
+        self.model.is_some()
+    }
+
+    /// Which supported laptop this is, if any.
+    pub fn model(&self) -> Option<&'static Model> {
+        self.model
     }
 
     /// True if settings can be changed (verified firmware + writable backend).
     pub fn can_write(&self) -> bool {
-        self.verified && self.ec.can_write()
+        self.model.is_some() && self.ec.can_write()
     }
 
     pub fn into_backend(self) -> B {
@@ -161,7 +168,7 @@ impl<B: EcBackend> Controller<B> {
             gpu_curve_temps,
             gpu_curve,
             firmware: self.firmware.clone(),
-            firmware_verified: self.verified,
+            firmware_verified: self.model.is_some(),
             cpu_temp_c: r(&mut self.ec, map::CPU_TEMP)?,
             cpu_fan_pct: r(&mut self.ec, map::CPU_FAN_SPEED)?,
             gpu_temp_c: r(&mut self.ec, map::GPU_TEMP)?,
@@ -186,10 +193,15 @@ impl<B: EcBackend> Controller<B> {
     }
 
     /// Fan mode plus the matching curve: `Advanced` gets `curve` (factory if
-    /// None); every other mode gets the factory curve back first, so "Auto"
-    /// really means MSI's own behaviour.
+    /// None); every other mode gets this model's factory curve back first,
+    /// so "Auto" really means MSI's own behaviour.
     pub fn set_fan_profile(&mut self, m: FanMode, curve: Option<FanCurve>) -> EcResult<()> {
-        let c = if m == FanMode::Advanced { curve.unwrap_or(FanCurve::FACTORY) } else { FanCurve::FACTORY };
+        let model = self.require_model()?;
+        let c = if m == FanMode::Advanced { curve.unwrap_or(model.factory) } else { model.factory };
+        // check the whole curve first: never leave half of one behind
+        if let Some(i) = (0..map::CURVE_POINTS).find(|&i| c.speeds()[i] < model.floor(i)) {
+            return Err(EcError::InvalidValue { addr: map::CPU_CURVE_SPEEDS + i as u8, value: c.speeds()[i] });
+        }
         self.write_curve(c)?;
         self.set_fan_mode(m)
     }
@@ -226,7 +238,7 @@ impl<B: EcBackend> Controller<B> {
     }
 
     fn set_bit(&mut self, addr: u8, bit: u8, on: bool) -> EcResult<()> {
-        self.require_verified()?;
+        self.require_model()?;
         let current = self.ec.read(addr)?;
         let next = map::with_bit(current, bit, on);
         if next == current {
@@ -235,8 +247,8 @@ impl<B: EcBackend> Controller<B> {
         self.guarded_write(addr, next)
     }
 
-    fn require_verified(&self) -> EcResult<()> {
-        if self.verified { Ok(()) } else { Err(EcError::UnsupportedFirmware(self.firmware.clone())) }
+    fn require_model(&self) -> EcResult<&'static Model> {
+        self.model.ok_or_else(|| EcError::UnsupportedFirmware(self.firmware.clone()))
     }
 
     fn value_is_valid(&mut self, addr: u8, value: u8) -> EcResult<bool> {
@@ -245,8 +257,8 @@ impl<B: EcBackend> Controller<B> {
             let current = self.ec.read(addr)?;
             return Ok((current ^ value) & !(1 << bit) == 0);
         }
-        if map::is_curve_speed(addr) {
-            return Ok((FanCurve::MIN_PCT..=FanCurve::MAX_PCT).contains(&value));
+        if let Some(i) = map::curve_point(addr) {
+            return Ok((self.require_model()?.floor(i)..=FanCurve::MAX_PCT).contains(&value));
         }
         Ok(match addr {
             map::SHIFT_MODE => ShiftMode::from_byte(value).is_some(),
@@ -258,7 +270,7 @@ impl<B: EcBackend> Controller<B> {
     }
 
     fn guarded_write(&mut self, addr: u8, value: u8) -> EcResult<()> {
-        self.require_verified()?;
+        self.require_model()?;
         if !map::is_writable(addr) {
             return Err(EcError::NotWritable(addr));
         }
@@ -406,9 +418,45 @@ mod tests {
         c.set_fan_profile(FanMode::Advanced, Some(FanCurve::MAX)).unwrap();
         c.set_fan_profile(FanMode::Auto, Some(FanCurve::MAX)).unwrap();
         let st = c.status().unwrap();
-        assert_eq!(st.cpu_curve, FanCurve::FACTORY.speeds());
-        assert_eq!(st.gpu_curve, FanCurve::FACTORY.speeds());
+        assert_eq!(st.cpu_curve, map::GF63_THIN_10UC.factory.speeds());
+        assert_eq!(st.gpu_curve, map::GF63_THIN_10UC.factory.speeds());
         assert_eq!(st.fan_mode, Ok(FanMode::Auto));
+    }
+
+    /// Issue #2: "Auto" on a GF63 8RD must give back its own curve, not the 10UC's.
+    #[test]
+    fn gf63_8rd_gets_its_own_factory_curve_back() {
+        let own = [35, 38, 42, 45, 50, 55, 62];
+        let mut c = Controller::new(MockEc::gf63_8rd()).unwrap();
+        assert_eq!(c.model(), Some(&map::GF63_8R));
+        c.set_fan_profile(FanMode::Auto, None).unwrap();
+        assert_eq!(c.ec.write_log, vec![(map::FAN_MODE, 0x0D)], "already factory: only the mode is written");
+        for m in [FanMode::Auto, FanMode::Silent] {
+            c.set_fan_profile(FanMode::Advanced, Some(FanCurve::MAX)).unwrap();
+            c.set_fan_profile(m, None).unwrap();
+            let st = c.status().unwrap();
+            assert_eq!((st.cpu_curve, st.gpu_curve), (own, own), "{m:?}");
+        }
+        // and as a custom curve
+        c.set_fan_profile(FanMode::Advanced, Some(map::GF63_8R.factory)).unwrap();
+        assert_eq!(c.status().unwrap().fan_mode, Ok(FanMode::Advanced));
+    }
+
+    #[test]
+    fn hot_points_never_go_below_the_models_own_floor() {
+        // the 8RD's curve is too slow for a 10UC: refused before any byte is written
+        let mut c = ctl();
+        assert!(matches!(c.set_fan_profile(FanMode::Advanced, Some(map::GF63_8R.factory)), Err(EcError::InvalidValue { .. })));
+        assert!(c.into_backend().write_log.is_empty());
+        for (ec, floor) in [(MockEc::gf63_idle(), [70, 85]), (MockEc::gf63_8rd(), [55, 62])] {
+            let mut c = Controller::new(ec).unwrap();
+            for base in [map::CPU_CURVE_SPEEDS, map::GPU_CURVE_SPEEDS] {
+                for (i, f) in [5, 6].into_iter().zip(floor) {
+                    assert!(matches!(c.write_checked(base + i, f - 1), Err(EcError::InvalidValue { .. })));
+                    c.write_checked(base + i, f).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

@@ -121,9 +121,24 @@ impl MockEc {
         let gpu_temps = [55, 61, 67, 73, 79, 85];
         regs[CPU_CURVE_TEMPS as usize..][..CURVE_STEPS].copy_from_slice(&cpu_temps);
         regs[GPU_CURVE_TEMPS as usize..][..CURVE_STEPS].copy_from_slice(&gpu_temps);
-        regs[CPU_CURVE_SPEEDS as usize..][..CURVE_POINTS].copy_from_slice(&FanCurve::FACTORY.speeds());
-        regs[GPU_CURVE_SPEEDS as usize..][..CURVE_POINTS].copy_from_slice(&FanCurve::FACTORY.speeds());
-        Self { regs, write_log: Vec::new() }
+        Self { regs, write_log: Vec::new() }.with_curve(GF63_THIN_10UC.factory)
+    }
+
+    /// The same, as a GF63 8RD (from its owner's status output, issue #2).
+    pub fn gf63_8rd() -> Self {
+        use super::map::*;
+        let mut ec = Self::gf63_idle().with_firmware("16R1EMS1.105").with_curve(GF63_8R.factory);
+        ec.regs[CPU_TEMP as usize] = 43;
+        ec.regs[CPU_FAN_SPEED as usize] = 35;
+        ec.regs[FAN_TACH as usize + 1] = 0xE3; // 227 -> 2,114 RPM
+        ec
+    }
+
+    fn with_curve(mut self, c: super::map::FanCurve) -> Self {
+        use super::map::*;
+        self.regs[CPU_CURVE_SPEEDS as usize..][..CURVE_POINTS].copy_from_slice(&c.speeds());
+        self.regs[GPU_CURVE_SPEEDS as usize..][..CURVE_POINTS].copy_from_slice(&c.speeds());
+        self
     }
 
     pub fn with_firmware(mut self, fw: &str) -> Self {

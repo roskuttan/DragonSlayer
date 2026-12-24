@@ -139,13 +139,15 @@ may be wrong.
 |---|---|---|
 | ✅ **Tested** | MSI GF63 Thin **10UC** | `16R5EMS1.102` |
 | 🟡 **Should work, untested** (same firmware family, so the app allows it) | MSI GF63 Thin **10UD**, GF63 Thin **10SC** | `16R5EMS1.1xx` |
-| ⚪ **Same register layout, not enabled yet** | GF63 8RC, GF63 Thin 9SC / 9SCSR / 10SCX(R) / 10SCS(R), GF65 Thin 9SE / 9SD / 10SCSXR / 10SD / 10SE / 10UE | `16R1`, `16R3`, `16R4`, `16W1`, `16W2` `EMS*.1xx` |
+| 🟡 **Fan control reported working** by an owner ([#2](https://github.com/roskuttan/DragonSlayer/issues/2)); battery limit and keyboard light not confirmed yet | MSI GF63 **8RD** (and 8RC, same firmware family) | `16R1EMS1.1xx` |
+| ⚪ **Same register layout, not enabled yet** | GF63 Thin 9SC / 9SCSR / 10SCX(R) / 10SCS(R), GF65 Thin 9SE / 9SD / 10SCSXR / 10SD / 10SE / 10UE | `16R3`, `16R4`, `16W1`, `16W2` `EMS*.1xx` |
 
 The model list comes from the [msi-ec](https://github.com/BeardOverflow/msi-ec)
 project (configuration `CONF_G1_7`). Models in the last row would need their
-firmware prefix added to `SUPPORTED_FW_PREFIXES` in `src/ec/map.rs` and a
-careful test, since the GF65 has two fans. If you own one, an issue with
-the output of `dragonslayer-cli status` is very welcome.
+firmware and their own factory fan curve added to `MODELS` in
+`src/ec/map.rs` and to the kernel module, and a careful test, since the GF65
+has two fans. If you own one, an issue with the output of
+`dragonslayer-cli status` (before changing anything) is very welcome.
 
 ## Install
 

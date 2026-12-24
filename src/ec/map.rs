@@ -1,16 +1,61 @@
-//! EC register map for the MSI GF63 Thin 10UC.
+//! EC register map for the MSI GF63 Thin 10UC and its siblings.
 //!
 //! Source: the open-source `msi-ec` Linux driver, config `CONF_G1_7`
-//! (firmware family `16R5EMS1.1`). Cross-checked against MSI's own service
+//! (firmware families `16R5EMS1.1` and `16R1EMS1.1`, among others: the same
+//! registers, but each model has its own factory fan curve, see `MODELS`).
+//! Cross-checked against MSI's own service
 //! log on this laptop, which reads EC offsets 0xEF and 0x98 through the
 //! memory window at 0xFC000800.
 //!
 //! This module is pure data + encode/decode. It never touches hardware.
 
-/// EC firmware families this map is known to be correct for.
-/// The driver compares the version string with the trailing update digits
-/// dropped, e.g. "16R5EMS1.104" is matched as "16R5EMS1.1".
-pub const SUPPORTED_FW_PREFIXES: &[&str] = &["16R5EMS1.1"];
+/// A laptop family this map is known to be correct for.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Model {
+    /// EC firmware family. The driver compares the version string with the
+    /// trailing update digits dropped: "16R5EMS1.104" matches "16R5EMS1.1".
+    pub fw: &'static str,
+    pub name: &'static str,
+    /// MSI's own fan curve (CPU and GPU alike), written back for "Auto".
+    pub factory: FanCurve,
+}
+
+/// The laptop DragonSlayer was made on. Its curve was read in Auto mode.
+pub static GF63_THIN_10UC: Model = Model { fw: "16R5EMS1.1", name: "GF63 Thin 10UC", factory: FanCurve([38, 43, 48, 54, 60, 70, 85]) };
+
+/// From an owner's `dragonslayer-cli status` on a GF63 8RD, firmware
+/// 16R1EMS1.105 (github.com/roskuttan/DragonSlayer/issues/2). Same
+/// temperature steps as the 10UC, gentler speeds.
+pub static GF63_8R: Model = Model { fw: "16R1EMS1.1", name: "GF63 8RC / 8RD", factory: FanCurve([35, 38, 42, 45, 50, 55, 62]) };
+
+/// Every supported laptop; the app is read-only on all others. The kernel
+/// module has the same list (kernel/dragonslayer_ec.c; a test compares them).
+pub static MODELS: [&Model; 2] = [&GF63_THIN_10UC, &GF63_8R];
+
+impl Model {
+    /// The model whose EC firmware is `fw` (as read from the EC), if supported.
+    pub fn of(fw: &str) -> Option<&'static Model> {
+        let fw = fw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+        MODELS.into_iter().find(|m| fw.starts_with(m.fw))
+    }
+
+    /// Lowest allowed fan speed at curve point `i`: MSI's own for the two
+    /// hottest points.
+    pub fn floor(&self, i: usize) -> u8 {
+        if i >= CURVE_POINTS - 2 { self.factory.0[i] } else { FanCurve::MIN_PCT }
+    }
+
+    /// True if `c` cools this laptop at least as well as MSI's own curve
+    /// when it is hot.
+    pub fn allows(&self, c: FanCurve) -> bool {
+        (0..CURVE_POINTS).all(|i| c.0[i] >= self.floor(i))
+    }
+
+    /// `speeds` as a curve for this laptop, if it keeps every safety rule.
+    pub fn curve(&self, speeds: [u8; CURVE_POINTS]) -> Option<FanCurve> {
+        FanCurve::new(speeds).filter(|&c| self.allows(c))
+    }
+}
 
 /// Where the ASCII firmware version string lives (per msi-ec).
 pub const FW_VERSION_ADDR: u8 = 0xA0;
@@ -73,10 +118,14 @@ pub const FN_WIN_SWAP_BIT: u8 = 4; // inverted: bit set = NOT swapped (to verify
 /// SHIFT_MODE is deliberately absent: unverified on this laptop.
 pub const WRITABLE: &[u8] = &[COOLER_BOOST, FAN_MODE, CHARGE_LIMIT, KBD_BACKLIGHT, WEBCAM];
 
-/// True if `addr` is one of the 14 fan-speed bytes (never the temperature steps).
+/// Which curve point `addr` is the fan speed of, if it is one of the 14
+/// fan-speed bytes (never the temperature steps).
+pub fn curve_point(addr: u8) -> Option<usize> {
+    [CPU_CURVE_SPEEDS, GPU_CURVE_SPEEDS].into_iter().filter_map(|base| addr.checked_sub(base)).map(usize::from).find(|&i| i < CURVE_POINTS)
+}
+
 pub fn is_curve_speed(addr: u8) -> bool {
-    let n = CURVE_POINTS as u8;
-    (CPU_CURVE_SPEEDS..CPU_CURVE_SPEEDS + n).contains(&addr) || (GPU_CURVE_SPEEDS..GPU_CURVE_SPEEDS + n).contains(&addr)
+    curve_point(addr).is_some()
 }
 
 /// Every address the app is ever allowed to write.
@@ -84,11 +133,6 @@ pub fn is_writable(addr: u8) -> bool {
     WRITABLE.contains(&addr) || is_curve_speed(addr)
 }
 
-/// Returns true if `fw` (as read from the EC) belongs to a supported family.
-pub fn firmware_supported(fw: &str) -> bool {
-    let fw = fw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    SUPPORTED_FW_PREFIXES.iter().any(|p| fw.starts_with(p))
-}
 
 /// Performance profile ("shift mode" in MSI terms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +247,8 @@ impl KbdBacklight {
 
 /// Fan speeds (percent) for the 7 points of a fan curve.
 ///
-/// Safety rules, enforced by `new`:
+/// Safety rules. `new` enforces the first two; the third depends on the
+/// laptop (`Model::allows`) and is enforced on every write:
 /// - every point between `MIN_PCT` and 100,
 /// - never decreasing (hotter never means slower),
 /// - the two hottest points never below factory, so cooling under heavy
@@ -214,10 +259,8 @@ pub struct FanCurve([u8; CURVE_POINTS]);
 impl FanCurve {
     pub const MIN_PCT: u8 = 20;
     pub const MAX_PCT: u8 = 100;
-    /// Read from this laptop's EC in Auto mode (same for CPU and GPU).
-    pub const FACTORY: FanCurve = FanCurve([38, 43, 48, 54, 60, 70, 85]);
 
-    // Quiet / Cool / Max are tuned from a measurement of this laptop
+    // Quiet / Cool / Max are tuned from a measurement of the 10UC
     // (research/measure-fan.ps1, 2026-11-17; docs/how-dragon-center-works.md):
     // - RPM is close to 59.5 x percent (35 % = 2,080, 50 % = 2,990,
     //   100 % = 5,770; Cooler Boost goes beyond the curve: 6,860).
@@ -237,25 +280,20 @@ impl FanCurve {
     /// As much as the curve allows: 100 % from 82 C.
     pub const MAX: FanCurve = FanCurve([60, 66, 66, 80, 90, 100, 100]);
 
-    /// Measured on this laptop: fan RPM per percent of fan speed.
+    /// Fan RPM per percent of fan speed, measured on the 10UC. The 8RD's
+    /// owner reports the same: 100 % = 5,998 RPM, 35 % = 2,114 RPM.
     pub const RPM_PER_PCT: f32 = 59.5;
 
     pub fn new(speeds: [u8; CURVE_POINTS]) -> Option<Self> {
         let in_range = speeds.iter().all(|s| (Self::MIN_PCT..=Self::MAX_PCT).contains(s));
         let rising = speeds.windows(2).all(|w| w[0] <= w[1]);
-        let f = Self::FACTORY.0;
-        let strong_top = (CURVE_POINTS - 2..CURVE_POINTS).all(|i| speeds[i] >= f[i]);
-        (in_range && rising && strong_top).then_some(Self(speeds))
+        (in_range && rising).then_some(Self(speeds))
     }
 
     pub fn speeds(self) -> [u8; CURVE_POINTS] {
         self.0
     }
 
-    /// Lowest allowed value for point `i` (the floor for the hottest two).
-    pub fn floor(i: usize) -> u8 {
-        if i >= CURVE_POINTS - 2 { Self::FACTORY.0[i] } else { Self::MIN_PCT }
-    }
 
     /// "a,b,c,d,e,f,g"
     pub fn to_text(self) -> String {
@@ -331,11 +369,24 @@ mod tests {
 
     #[test]
     fn firmware_matching() {
-        assert!(firmware_supported("16R5EMS1.104"));
-        assert!(firmware_supported("16R5EMS1.1\0\0"));
-        assert!(!firmware_supported("16R5EMS2.104"));
-        assert!(!firmware_supported("17F2EMS1.1"));
-        assert!(!firmware_supported(""));
+        assert_eq!(Model::of("16R5EMS1.104"), Some(&GF63_THIN_10UC));
+        assert_eq!(Model::of("16R5EMS1.1\0\0"), Some(&GF63_THIN_10UC));
+        assert_eq!(Model::of("16R1EMS1.105"), Some(&GF63_8R));
+        for other in ["16R5EMS2.104", "16R1EMS2.105", "16R3EMS1.104", "17F2EMS1.1", ""] {
+            assert_eq!(Model::of(other), None, "{other}");
+        }
+    }
+
+    /// The kernel module checks writes on its own: its list must match.
+    #[test]
+    fn kernel_module_has_the_same_models() {
+        let c = include_str!("../../kernel/dragonslayer_ec.c");
+        for m in MODELS {
+            let floor: Vec<String> = (0..CURVE_POINTS).map(|i| m.floor(i).to_string()).collect();
+            let row = format!("{{ \"{}\", {{ {} }} }},", m.fw, floor.join(", "));
+            assert!(c.contains(&row), "kernel/dragonslayer_ec.c needs: {row}");
+        }
+        assert_eq!(c.matches("EMS").count(), MODELS.len(), "no model only the kernel module knows");
     }
 
     #[test]
@@ -372,12 +423,15 @@ mod tests {
 
     #[test]
     fn fan_curve_rules() {
-        for c in [FanCurve::FACTORY, FanCurve::QUIET, FanCurve::COOL, FanCurve::MAX] {
-            assert_eq!(FanCurve::new(c.speeds()), Some(c), "presets must pass the rules");
+        let ten = &GF63_THIN_10UC;
+        for m in MODELS {
+            for c in [m.factory, FanCurve::QUIET, FanCurve::COOL, FanCurve::MAX] {
+                assert_eq!(m.curve(c.speeds()), Some(c), "{}: presets must pass the rules", m.name);
+            }
         }
         // presets: each step up in name is at least as fast at every point,
         // and none changes speed at the 64 C step this laptop idles on
-        let order = [FanCurve::QUIET, FanCurve::FACTORY, FanCurve::COOL, FanCurve::MAX];
+        let order = [FanCurve::QUIET, ten.factory, FanCurve::COOL, FanCurve::MAX];
         for w in order.windows(2) {
             assert!(w[0].speeds().iter().zip(w[1].speeds()).all(|(a, b)| *a <= b), "{w:?}");
         }
@@ -387,9 +441,12 @@ mod tests {
         assert_eq!(FanCurve::new([19, 43, 48, 54, 60, 70, 85]), None, "below minimum");
         assert_eq!(FanCurve::new([38, 43, 48, 54, 60, 70, 101]), None, "above 100");
         assert_eq!(FanCurve::new([38, 50, 48, 54, 60, 70, 85]), None, "decreasing");
-        assert_eq!(FanCurve::new([38, 43, 48, 54, 60, 69, 85]), None, "hot point below factory");
-        assert_eq!(FanCurve::new([38, 43, 48, 54, 60, 70, 84]), None, "top point below factory");
-        assert_eq!(FanCurve::parse("38, 43,48,54,60,70,85"), Some(FanCurve::FACTORY));
+        assert_eq!(ten.curve([38, 43, 48, 54, 60, 69, 85]), None, "hot point below factory");
+        assert_eq!(ten.curve([38, 43, 48, 54, 60, 70, 84]), None, "top point below factory");
+        assert!(!ten.allows(GF63_8R.factory), "the 8RD's own curve is too slow for the 10UC");
+        assert_eq!(GF63_8R.curve([35, 38, 42, 45, 50, 54, 62]), None, "8RD: hot point below its factory");
+        assert_eq!(GF63_8R.curve([35, 38, 42, 45, 50, 55, 61]), None, "8RD: top point below its factory");
+        assert_eq!(FanCurve::parse("38, 43,48,54,60,70,85"), Some(ten.factory));
         assert_eq!(FanCurve::parse(&FanCurve::COOL.to_text()), Some(FanCurve::COOL));
         assert_eq!(FanCurve::parse("38,43,48"), None);
         assert_eq!(FanCurve::parse("x"), None);

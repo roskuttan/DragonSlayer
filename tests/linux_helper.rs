@@ -9,7 +9,7 @@ use std::process::Command;
 use dragonslayer::controller::Controller;
 use dragonslayer::ec::backend::{EcBackend, EcError};
 use dragonslayer::ec::helper::HelperEc;
-use dragonslayer::ec::map::{self, FanCurve, FanMode};
+use dragonslayer::ec::map::{self, FanCurve, FanMode, GF63_THIN_10UC};
 
 fn helper() -> HelperEc {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dragonslayer-ec-helper"));
@@ -38,7 +38,7 @@ fn reads_and_writes_through_the_helper() {
 
     // back to MSI's curve, like the app does when it quits
     ctl.set_fan_profile(FanMode::Auto, None).unwrap();
-    assert_eq!(ctl.status().unwrap().cpu_curve, FanCurve::FACTORY.speeds());
+    assert_eq!(ctl.status().unwrap().cpu_curve, GF63_THIN_10UC.factory.speeds());
     assert_eq!(ctl.dump().unwrap().len(), 256);
 }
 
