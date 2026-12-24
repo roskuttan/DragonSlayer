@@ -136,7 +136,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::ec::map::{ChargeLimit, FanCurve, KbdBacklight};
+    use crate::ec::map::{ChargeLimit, KbdBacklight, GF63_THIN_10UC};
 
     fn status(cpu: u8, gpu: u8, boost: bool) -> Status {
         Status {
@@ -155,9 +155,9 @@ mod tests {
             webcam_on: false,
             fn_win_swapped: false,
             cpu_curve_temps: [55, 64, 73, 76, 82, 88],
-            cpu_curve: FanCurve::FACTORY.speeds(),
+            cpu_curve: GF63_THIN_10UC.factory.speeds(),
             gpu_curve_temps: [55, 61, 67, 73, 79, 85],
-            gpu_curve: FanCurve::FACTORY.speeds(),
+            gpu_curve: GF63_THIN_10UC.factory.speeds(),
         }
     }
 

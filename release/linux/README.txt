@@ -38,6 +38,7 @@ UNINSTALL
   The fan goes back to the laptop's own curve.
 
 Tested on the MSI GF63 Thin 10UC. Should work on the GF63 Thin 10UD and
-10SC. On other laptops it opens read-only and changes nothing.
+10SC; fan control is reported working on the GF63 8RD. On other laptops it
+opens read-only and changes nothing.
 
 Not affiliated with MSI. Use at your own risk. License: MIT (LICENSE.txt).

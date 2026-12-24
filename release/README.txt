@@ -7,7 +7,8 @@ BEFORE YOU INSTALL
   1. Install PawnIO (the signed driver DragonSlayer uses):
      https://github.com/namazso/PawnIO/releases
   2. Tested on the MSI GF63 Thin 10UC. Should work on the GF63 Thin 10UD
-     and 10SC. On other laptops it opens read-only and changes nothing.
+     and 10SC; fan control is reported working on the GF63 8RD. On other
+     laptops it opens read-only and changes nothing.
 
 INSTALL
   Double-click Install.cmd and click Yes on the admin prompt.

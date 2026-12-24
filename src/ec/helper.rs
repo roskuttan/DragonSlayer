@@ -31,7 +31,6 @@ use std::sync::OnceLock;
 
 use super::backend::{EcBackend, EcError, EcResult};
 use super::knobs::Knobs;
-use super::map::{self, FanCurve};
 use crate::controller::Controller;
 
 pub const HELPER_NAME: &str = "dragonslayer-ec-helper";
@@ -93,7 +92,7 @@ fn answer<B: EcBackend>(ctl: &mut Controller<B>, knobs: &mut Knobs, line: &str) 
             _ => Err(EcError::Io("bad range".into())),
         },
         ["W", a, v] => match (hex(a), hex(v)) {
-            (Some(a), Some(v)) => checked_write(ctl, a, v).map(|()| "OK".to_string()),
+            (Some(a), Some(v)) => ctl.write_checked(a, v).map(|()| "OK".to_string()),
             _ => Err(EcError::Io("bad write".into())),
         },
         // the two non-EC settings; Knobs checks the values
@@ -109,20 +108,6 @@ fn answer<B: EcBackend>(ctl: &mut Controller<B>, knobs: &mut Knobs, line: &str) 
         _ => Err(EcError::Io("unknown request".into())),
     };
     result.unwrap_or_else(|e| encode_err(&e))
-}
-
-/// The Controller's checks, plus the fan floor: the two hottest curve
-/// points never go below MSI's own speeds (the app's `FanCurve` already
-/// guarantees that; here a program talking to the helper directly can't
-/// get around it either).
-fn checked_write<B: EcBackend>(ctl: &mut Controller<B>, addr: u8, value: u8) -> EcResult<()> {
-    if map::is_curve_speed(addr) {
-        let base = if addr >= map::GPU_CURVE_SPEEDS { map::GPU_CURVE_SPEEDS } else { map::CPU_CURVE_SPEEDS };
-        if value < FanCurve::floor(usize::from(addr - base)) {
-            return Err(EcError::InvalidValue { addr, value });
-        }
-    }
-    ctl.write_checked(addr, value)
 }
 
 /// Serves requests until the app closes the pipe.
@@ -389,7 +374,7 @@ impl EcBackend for HelperEc {
 mod tests {
     use super::*;
     use crate::ec::backend::MockEc;
-    use crate::ec::map::KbdBacklight;
+    use crate::ec::map::{self, KbdBacklight};
 
     fn ask(ctl: &mut Controller<MockEc>, lines: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -423,6 +408,10 @@ mod tests {
         assert_eq!(r[2], format!("ERR iv {gpu_hot:02x} 45"));
         assert_eq!(r[3], "OK", "90 % at the top is fine");
         assert_eq!(r[4], "OK", "20 % at the coolest point is fine");
+        // each model has its own floor: a GF63 8RD's top point is 62 %
+        let mut ctl = Controller::new(MockEc::gf63_8rd()).unwrap();
+        let r = ask(&mut ctl, &format!("W {top:02x} 3d\nW {top:02x} 3e\n"));
+        assert_eq!(r, ["READY 1\t\tmock".to_string(), format!("ERR iv {top:02x} 3d"), "OK".into()]);
     }
 
     #[test]

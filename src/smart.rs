@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use crate::ec::map::FanCurve;
+use crate::ec::map::{FanCurve, GF63_THIN_10UC};
 
 /// Load levels (rows of the map).
 pub const LOADS: usize = 5;
@@ -162,7 +162,8 @@ fn level_of(load_index: f32) -> usize {
 }
 
 /// The curve to write for a Smart speed: that speed everywhere, except the
-/// two hottest points (82 C, 88 C), which keep the factory floor (70, 85 %).
+/// two hottest points (82 C, 88 C), which keep the 10UC's factory floor
+/// (70, 85 %) on every model: at least as strong as each one's own.
 /// So a frozen app can never leave the fan slow on a hot laptop.
 ///
 /// Not an earlier ramp: the first version also stepped up at 73 and 76 C,
@@ -173,9 +174,9 @@ pub fn curve_for(pct: u8) -> FanCurve {
     let p = pct.clamp(FanCurve::MIN_PCT, FanCurve::MAX_PCT);
     let mut s = [p; 7];
     for (i, v) in s.iter_mut().enumerate() {
-        *v = p.max(FanCurve::floor(i));
+        *v = p.max(GF63_THIN_10UC.floor(i));
     }
-    FanCurve::new(s).unwrap_or(FanCurve::FACTORY)
+    FanCurve::new(s).unwrap_or(GF63_THIN_10UC.factory)
 }
 
 impl Brain {
@@ -795,8 +796,9 @@ app 900 60 dragonslayer.exe
         for pct in 0..=120u8 {
             let c = curve_for(pct).speeds();
             assert!(FanCurve::new(c).is_some(), "{pct}: {c:?}");
-            let fl = FanCurve::FACTORY.speeds();
-            assert!((5..7).all(|i| c[i] >= fl[i]), "{pct}: never below the factory floor when hot");
+            for m in crate::ec::map::MODELS {
+                assert!(m.curve(c).is_some(), "{pct}: never below the {} floor when hot", m.name);
+            }
         }
         assert_eq!(curve_for(30).speeds(), [30, 30, 30, 30, 30, 70, 85], "no steps below 82 C: spikes must not move the fan");
         assert_eq!(curve_for(90).speeds(), [90; 7]);
